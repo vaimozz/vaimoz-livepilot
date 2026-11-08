@@ -10,6 +10,12 @@ import { getStreamHealth, getAllStreamHealth } from '../ffmpegRunner.js';
 import { db } from '../../db/database.js';
 
 export const healthRouter = Router();
+
+// ── GET /api/health — basic health check (no auth required) ──────────────────
+healthRouter.get('/', (req, res) => {
+  res.json({ ok: true, app: 'Vaimoz LivePilot', env: process.env.NODE_ENV || 'development', time: new Date().toISOString() });
+});
+
 healthRouter.use(requireAuth);
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

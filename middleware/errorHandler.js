@@ -14,10 +14,14 @@ export function errorHandler(error, req, res, next) {
 
   // Mencegah API eksternal (spt YouTube) yang melempar 401 membuat user Vaimoz ter-logout.
   // Auth internal kita (middleware/auth.js) langsung me-return res.status(401) tanpa lewat errorHandler.
+  let message = error.message || 'Terjadi error server.';
   if (status === 401) {
     status = 400;
+    if (!message.toLowerCase().includes('token') && !message.toLowerCase().includes('auth')) {
+      message = `Autentikasi Layanan Eksternal Gagal: ${message}`;
+    }
   }
 
-  logEvent('ERROR', 'Server', error.message || 'Unknown error');
-  res.status(status).json({ error: error.message || 'Terjadi error server.' });
+  logEvent('ERROR', 'Server', message);
+  res.status(status).json({ error: message });
 }

@@ -5,6 +5,7 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import { serializeStream } from '../../utils/serializers.js';
 import { listRunningStreams, startFfmpegStream, stopFfmpegStream } from '../ffmpegRunner.js';
 import { getLiveStreamStats } from '../youtubeAnalyticsService.js';
+import { cancelAutoStop } from '../scheduler.js';
 
 export const streamsRouter = Router();
 streamsRouter.use(requireAuth);
@@ -191,6 +192,7 @@ streamsRouter.post('/start-campaign', asyncHandler(async (req, res) => {
 
 // ── POST /streams/:id/stop ────────────────────────────────────────────────────
 streamsRouter.post('/:id/stop', asyncHandler(async (req, res) => {
+  cancelAutoStop(req.params.id);
   const result = stopFfmpegStream(req.params.id);
   // Update status campaign terkait
   const stream = db.prepare('SELECT campaign_id FROM streams WHERE id = ?').get(Number(req.params.id));

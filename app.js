@@ -24,6 +24,33 @@ import { apikeysRouter } from './services/http/apikeys.routes.js';
 import { loadScheduledCampaigns, setupAutoCleanup } from './services/scheduler.js';
 import { errorHandler, notFound } from './middleware/errorHandler.js';
 
+// Simple in-memory rate limiter untuk endpoint login (tanpa dependensi eksternal)
+const loginAttempts = new Map();
+function loginRateLimiter(req, res, next) {
+  const ip = req.ip || req.connection.remoteAddress || 'unknown';
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000; // 15 menit
+  const maxAttempts = 20;
+  const entry = loginAttempts.get(ip) || { count: 0, resetAt: now + windowMs };
+  if (now > entry.resetAt) {
+    entry.count = 0;
+    entry.resetAt = now + windowMs;
+  }
+  entry.count++;
+  loginAttempts.set(ip, entry);
+  if (entry.count > maxAttempts) {
+    return res.status(429).json({ error: 'Terlalu banyak percobaan login. Coba lagi dalam 15 menit.' });
+  }
+  next();
+}
+// Bersihkan entry lama setiap 30 menit agar tidak memory leak
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of loginAttempts.entries()) {
+    if (now > entry.resetAt) loginAttempts.delete(ip);
+  }
+}, 30 * 60 * 1000);
+
 initDatabase();
 try {
   // Kill orphaned FFmpeg processes to prevent zombie streams
@@ -60,10 +87,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use('/uploads', express.static(config.uploadDir));
 app.use('/public', express.static(path.resolve(process.cwd(), 'public')));
 
-app.get('/api/health', (req, res) => {
-  res.json({ ok: true, app: 'Vaimoz LivePilot', env: config.env, time: new Date().toISOString() });
-});
-
+app.use('/api/auth/login', loginRateLimiter);
 app.use('/api/auth', authRouter);
 app.use('/api/assets', assetsRouter);
 app.use('/api/playlists', playlistsRouter);

@@ -33,7 +33,11 @@ if (adminPassword === 'admin123' && process.env.NODE_ENV !== 'test') {
 export const config = {
   env: process.env.NODE_ENV || 'development',
   port: Number(process.env.PORT || 8787),
-  clientOrigin: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
+  // BUG-L2 FIX: Support multi-origin CORS (pisahkan dengan koma di env CLIENT_ORIGIN)
+  clientOrigin: (() => {
+    const origins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173').split(',').map(o => o.trim()).filter(Boolean);
+    return origins.length === 1 ? origins[0] : origins;
+  })(),
   appBaseUrl: process.env.APP_BASE_URL || 'http://localhost:8787',
   // BUG-H1 FIX: Gunakan secret yang sudah divalidasi di atas
   jwtSecret: jwtSecret || 'dev-only-change-me',

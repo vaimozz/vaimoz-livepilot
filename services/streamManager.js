@@ -3,6 +3,7 @@ import { stopFfmpegStream } from './ffmpegRunner.js';
 import { completeBroadcast } from './youtubeLiveService.js';
 import { stopChatbot } from './youtubeChatService.js';
 import { stopStreamMonitoring } from './youtubeAnalyticsService.js';
+import { cancelAutoStop } from './scheduler.js';
 
 /**
  * Stop an active campaign stream and clean up all associated services
@@ -52,7 +53,8 @@ export async function stopActiveCampaignStream(campaignId) {
       logEvent('WARN', 'YouTube Analytics', `Failed to stop monitoring: ${error.message}`);
     }
 
-    // 3. Stop FFmpeg stream
+    // 3. Stop FFmpeg stream & cancel auto-stop timer
+    cancelAutoStop(activeStream.id);
     const result = stopFfmpegStream(activeStream.id);
     if (result.stopped) anyStopped = true;
 

@@ -357,6 +357,14 @@ function runMigrations() {
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
     `);
+
+    // ── OPTIMASI: Tambahkan index untuk query yang sering dipakai ─────────────
+    db.exec('CREATE INDEX IF NOT EXISTS idx_streams_campaign_id ON streams(campaign_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_streams_status ON streams(status)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_campaigns_status ON campaigns(status)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_logs_created_at ON logs(created_at)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_notifications_is_read ON notifications(is_read)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_recurring_history_campaign_id ON recurring_history(campaign_id)');
   });
 
   // Jalankan seluruh migrasi dalam satu transaction atomik
@@ -374,7 +382,17 @@ function seedAdmin() {
 function seedInitialData() {
   // Tidak ada seed data dummy untuk aset, playlist, channel, atau campaign.
   // Admin default tetap dibuat oleh seedAdmin(), sedangkan data aplikasi wajib berasal dari upload/OAuth/API nyata.
-  removeLegacySampleData();
+  // BUG-L3 FIX: Hanya jalankan cleanup jika belum pernah dijalankan (cek via settings table)
+  try {
+    const cleaned = db.prepare("SELECT value FROM settings WHERE key = 'legacy_data_cleaned'").get();
+    if (!cleaned) {
+      removeLegacySampleData();
+      db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('legacy_data_cleaned', '1')").run();
+    }
+  } catch {
+    // Settings table mungkin belum ada (database baru), jalankan saja
+    removeLegacySampleData();
+  }
 }
 
 function removeLegacySampleData() {
@@ -404,7 +422,12 @@ function removeLegacySampleData() {
 }
 
 export function logEvent(level, source, message) {
-  db.prepare('INSERT INTO logs (level, source, message) VALUES (?, ?, ?)').run(level, source, message);
+  try {
+    db.prepare('INSERT INTO logs (level, source, message) VALUES (?, ?, ?)').run(level, source, message);
+  } catch (e) {
+    // Fallback ke console jika database tidak tersedia / terkunci
+    console.error(`[LOG FALLBACK] [${level}] [${source}] ${String(message).slice(0, 500)}`);
+  }
 }
 
 export function readJson(value, fallback = {}) {

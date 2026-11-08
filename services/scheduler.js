@@ -4,6 +4,7 @@ import { startFfmpegStream } from './ffmpegRunner.js';
 import { stopActiveCampaignStream } from './streamManager.js';
 
 const jobs = new Map();
+const autoStopTimers = new Map(); // Map<streamId, timeoutId> untuk auto-stop
 
 /**
  * Generate cron expression based on recurring configuration
@@ -198,9 +199,17 @@ function calculateNextExecution(campaign) {
     const minute = parseInt(minutePart, 10);
 
     // Untuk daily/weekly: cari tanggal berikutnya yang cocok
-    const nextDate = new Date(now);
+    // BUG-M5 FIX: Kalkulasi berbasis timezone kampanye, bukan timezone server lokal
+    const nowInTz = new Date(new Date().toLocaleString('en-US', { timeZone: tz }));
+    const nextDate = new Date(now); // Tetap gunakan UTC untuk penyimpanan
     nextDate.setSeconds(0, 0);
-    nextDate.setHours(hour, minute);
+    // Hitung offset antara server lokal dan target timezone
+    const serverOffset = now.getTime() - nowInTz.getTime();
+    // Set jam berdasarkan timezone target
+    const targetTime = new Date(nowInTz);
+    targetTime.setHours(hour, minute, 0, 0);
+    // Konversi kembali ke UTC
+    nextDate.setTime(targetTime.getTime() + serverOffset);
 
     // Jika waktu hari ini sudah lewat, mulai dari besok
     if (nextDate <= now) {
@@ -372,13 +381,15 @@ async function executeCampaign(campaignData) {
           }
           
           logEvent('INFO', 'Scheduler', `Durasi kampanye #${campaign.id} (${durationMinutes} menit) telah habis. Menghentikan stream secara otomatis.`);
+          autoStopTimers.delete(streamId);
           stopActiveCampaignStream(campaign.id).catch(e => logEvent('ERROR', 'Scheduler', `Gagal menghentikan stream kampanye #${campaign.id}: ${e.message}`));
         } catch (e) {
           logEvent('ERROR', 'Scheduler', `Gagal mengecek jadwal auto-stop stream #${streamId}: ${e.message}`);
         }
       };
 
-      setTimeout(scheduleStopCheck, ms);
+      const timerId = setTimeout(scheduleStopCheck, ms);
+      autoStopTimers.set(streamId, timerId);
       logEvent('INFO', 'Scheduler', `Auto-stop dijadwalkan dalam ${durationMinutes} menit untuk kampanye #${campaign.id}`);
     }
     
@@ -543,4 +554,18 @@ export function resumeScheduledCampaign(id) {
   scheduleCampaign(campaign);
   logEvent('INFO', 'Scheduler', `Kampanye #${id} dilanjutkan`);
   return true;
+}
+
+/**
+ * Batalkan auto-stop timer untuk stream tertentu (misalnya jika stream dihentikan manual)
+ */
+export function cancelAutoStop(streamId) {
+  const timerId = autoStopTimers.get(Number(streamId));
+  if (timerId) {
+    clearTimeout(timerId);
+    autoStopTimers.delete(Number(streamId));
+    logEvent('INFO', 'Scheduler', `Auto-stop timer untuk stream #${streamId} dibatalkan.`);
+    return true;
+  }
+  return false;
 }
