@@ -72,7 +72,15 @@ export function ManualRtmpForm({ state, setters, onSaveDraft, onStartLive, onSto
           <select
             className="mt-2 w-full rounded-2xl border border-slate-800 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-cyan-500"
             value={state.manualPlatform || 'YouTube Manual RTMP'}
-            onChange={(e) => setters.setManualPlatform?.(e.target.value)}
+            onChange={(e) => {
+              const platform = e.target.value;
+              setters.setManualPlatform?.(platform);
+              if (platform === 'Facebook Manual RTMP' && (!state.manualRtmpUrl || state.manualRtmpUrl.includes('youtube'))) {
+                setters.setManualRtmpUrl?.('rtmps://live-api-s.facebook.com:443/rtmp/');
+              } else if (platform === 'YouTube Manual RTMP' && (!state.manualRtmpUrl || state.manualRtmpUrl.includes('facebook'))) {
+                setters.setManualRtmpUrl?.('rtmp://a.rtmp.youtube.com/live2');
+              }
+            }}
             disabled={isLive}
           >
             <option>YouTube Manual RTMP</option>

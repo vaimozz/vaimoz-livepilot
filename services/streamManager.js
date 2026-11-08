@@ -73,6 +73,24 @@ export async function stopActiveCampaignStream(campaignId) {
         logEvent('ERROR', 'YouTube Live', `Failed to complete broadcast: ${error.message}`);
       }
     }
+
+    // 5. Complete Facebook Live video if exists
+    if (activeStream.facebook_live_video_id) {
+      try {
+        let cfg = {};
+        try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
+        const facebookPageId = cfg.facebookPageId;
+        if (facebookPageId) {
+          const pageRow = db.prepare('SELECT access_token FROM facebook_pages WHERE page_id = ?').get(facebookPageId);
+          if (pageRow?.access_token) {
+            const { endFacebookLiveVideo } = await import('./facebookLiveService.js');
+            await endFacebookLiveVideo(activeStream.facebook_live_video_id, pageRow.access_token);
+          }
+        }
+      } catch (err) {
+        logEvent('WARN', 'Facebook Live', `Gagal mengakhiri Facebook live video: ${err.message}`);
+      }
+    }
   }
 
   // 5. Update campaign status → Draft (or Scheduled if recurring)

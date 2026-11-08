@@ -358,6 +358,27 @@ function runMigrations() {
       );
     `);
 
+    // ── FITUR: Facebook Live Support ──────────────────────────────────────────
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS facebook_pages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        page_id TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        access_token TEXT NOT NULL,
+        avatar TEXT,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
+    if (!streamCols.includes('facebook_live_video_id')) {
+      db.exec('ALTER TABLE streams ADD COLUMN facebook_live_video_id TEXT');
+    }
+    if (!streamCols.includes('facebook_watch_url')) {
+      db.exec('ALTER TABLE streams ADD COLUMN facebook_watch_url TEXT');
+    }
+
     // ── OPTIMASI: Tambahkan index untuk query yang sering dipakai ─────────────
     db.exec('CREATE INDEX IF NOT EXISTS idx_streams_campaign_id ON streams(campaign_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_streams_status ON streams(status)');

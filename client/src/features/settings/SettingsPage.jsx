@@ -7,6 +7,7 @@ import { facebookIntegrationChecklist } from '@/data/integrations.js';
 import { api } from '@/lib/api.js';
 import { WebhookSettings } from './WebhookSettings.jsx';
 import { ApiKeySettings } from './ApiKeySettings.jsx';
+import { FacebookSettings } from './FacebookSettings.jsx';
 import GoogleCloudProjects from './GoogleCloudProjects.jsx';
 
 function channelInitial(ch) {
@@ -527,6 +528,9 @@ export function SettingsPage() {
           </div>
         </CardContent>
       </Card>
+
+      {/* Facebook Live Settings */}
+      <FacebookSettings onMessage={setSettingsMessage} />
 
       {/* Webhook Outbound */}
       <WebhookSettings onMessage={setSettingsMessage} />

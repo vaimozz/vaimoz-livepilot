@@ -182,6 +182,21 @@ export const api = {
       return apiRequest(`/youtube/channels/${channelId}/analytics${search ? `?${search}` : ''}`);
     },
   },
+  facebook: {
+    pages: () => apiRequest('/facebook/pages'),
+    addPage: (pageId, pageAccessToken) =>
+      apiRequest('/facebook/pages', {
+        method: 'POST',
+        body: JSON.stringify({ pageId, pageAccessToken }),
+      }),
+    testToken: (pageId, pageAccessToken) =>
+      apiRequest('/facebook/test-token', {
+        method: 'POST',
+        body: JSON.stringify({ pageId, pageAccessToken }),
+      }),
+    deletePage: (id) => apiRequest(`/facebook/pages/${id}`, { method: 'DELETE' }),
+    setDefaultPage: (id) => apiRequest(`/facebook/pages/${id}/default`, { method: 'POST' }),
+  },
   chatbot: {
     start: (campaignId, payload) => apiRequest(`/campaigns/${campaignId}/chatbot/start`, { method: 'POST', body: JSON.stringify(payload) }),
     stop: (campaignId) => apiRequest(`/campaigns/${campaignId}/chatbot/stop`, { method: 'POST' }),
