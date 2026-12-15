@@ -73,7 +73,7 @@ export function SettingsPage() {
       setTelegramSaved(s.telegram_bot_token?.set === true);
       if (typeof s.telegram_chat_id === 'string') setTelegramChatId(s.telegram_chat_id);
 
-      setGoogleConfigured(s.google_client_id?.set === true || s._env?.hasGoogleClientId === true);
+      setGoogleConfigured(Boolean(s.google_client_id) || s._env?.hasGoogleClientId === true);
       setGeminiConfigured(s.gemini_api_key?.set === true || s._env?.hasGeminiApiKey === true);
       if (typeof s.gemini_api_url === 'string') setGeminiApiUrl(s.gemini_api_url);
 

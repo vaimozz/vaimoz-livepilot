@@ -106,7 +106,7 @@ monitorRouter.get('/metrics', asyncHandler(async (req, res) => {
 }));
 
 monitorRouter.get('/logs', asyncHandler(async (req, res) => {
-  const limit = Math.min(Number(req.query.limit || 200), 1000);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 1000);
   const source = req.query.source ? String(req.query.source) : '';
   const rows = source
     ? db.prepare('SELECT * FROM logs WHERE source = ? ORDER BY id DESC LIMIT ?').all(source, limit)

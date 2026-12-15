@@ -33,9 +33,10 @@ function getGeminiConfig() {
  */
 async function generateTextWithFallback(apiKey, baseUrl, promptText) {
   const tryModel = async (modelName) => {
-    const req = await fetch(`${baseUrl}/v1beta/models/${modelName}:generateContent?key=${apiKey}`, {
+    const req = await fetch(`${baseUrl}/v1beta/models/${encodeURIComponent(modelName)}:generateContent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      signal: AbortSignal.timeout(60000),
       body: JSON.stringify({
         contents: [{ role: "user", parts: [{ text: promptText }] }],
         generationConfig: { temperature: 0.7 }
@@ -50,19 +51,19 @@ async function generateTextWithFallback(apiKey, baseUrl, promptText) {
 
   // 1. Coba model standar terbaru
   try {
-    return await tryModel('gemini-1.5-flash');
+    return await tryModel('gemini-2.5-flash');
   } catch (err) {
     if (err.status !== 404) throw err;
   }
 
   try {
-    return await tryModel('gemini-1.5-pro');
+    return await tryModel('gemini-2.0-flash');
   } catch (err) {
     if (err.status !== 404) throw err;
   }
 
   // 2. Jika standar 404, fetch list models yang diizinkan untuk API Key ini
-  const listReq = await fetch(`${baseUrl}/v1beta/models?key=${apiKey}`);
+  const listReq = await fetch(`${baseUrl}/v1beta/models`, { headers: { 'x-goog-api-key': apiKey }, signal: AbortSignal.timeout(30000) });
   if (!listReq.ok) {
     const errText = await listReq.text();
     throw new Error(`Google API menolak akses. Status: ${listReq.status}. Pesan: ${errText}`);
@@ -116,22 +117,30 @@ Respond ONLY with a raw JSON object. Exact structure:
   "tags": "tag1, tag2, tag3"
 }`;
 
-    // Gunakan POST request ke Pollinations menggunakan model default (gpt-4o-mini)
-    const req = await fetch('https://text.pollinations.ai/', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        messages: [{ role: 'user', content: promptText }],
-        jsonMode: true
-      })
-    });
-    
-    if (!req.ok) {
-      const errText = await req.text();
-      throw new Error(`Pollinations API Error: ${req.statusText} - ${errText}`);
+    // Jika API key Gemini diisi di Pengaturan, pakai Gemini sungguhan.
+    // Tanpa key, fallback ke Pollinations (layanan pihak ketiga gratis) dan dicatat jelas di log.
+    const { apiKey, baseUrl } = getGeminiConfig();
+    let textResult;
+    if (apiKey) {
+      const data = await generateTextWithFallback(apiKey, baseUrl, promptText);
+      textResult = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    } else {
+      logEvent('INFO', 'AI Generator', 'Gemini API key belum diisi; memakai layanan pihak ketiga text.pollinations.ai.');
+      const req = await fetch('https://text.pollinations.ai/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: promptText }],
+          jsonMode: true
+        }),
+        signal: AbortSignal.timeout(60000),
+      });
+      if (!req.ok) {
+        const errText = await req.text();
+        throw new Error(`Pollinations API Error: ${req.statusText} - ${errText.slice(0, 300)}`);
+      }
+      textResult = await req.text();
     }
-
-    let textResult = await req.text();
     textResult = textResult.trim();
     
     // Clean up markdown code blocks if the AI accidentally adds them

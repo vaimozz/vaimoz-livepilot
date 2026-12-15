@@ -30,7 +30,9 @@ function validateWebhookPayload({ name, url, events }) {
   if (!url || typeof url !== 'string' || !url.trim()) {
     return 'URL webhook wajib diisi.';
   }
-  try { new URL(url); } catch { return 'URL webhook tidak valid.'; }
+  let parsed;
+  try { parsed = new URL(url); } catch { return 'URL webhook tidak valid.'; }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return 'URL webhook harus http:// atau https://.';
   if (!Array.isArray(events) || events.length === 0) {
     return 'Pilih minimal satu event untuk webhook.';
   }
@@ -140,8 +142,7 @@ webhooksRouter.post('/:id/test', asyncHandler(async (req, res) => {
   let httpStatus = null;
   let errorMessage = null;
   try {
-    const { default: nodeFetch } = await import('node-fetch');
-    const response = await nodeFetch(wh.url, { method: 'POST', headers, body: payload, timeout: 10000 });
+    const response = await fetch(wh.url, { method: 'POST', headers, body: payload, signal: AbortSignal.timeout(10000) });
     httpStatus = response.status;
   } catch (err) {
     errorMessage = err.message;

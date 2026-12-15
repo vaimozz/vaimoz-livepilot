@@ -251,6 +251,7 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
       setManualPlatform(config.platform || 'YouTube Manual RTMP');
       setManualRtmpUrl(config.rtmpUrl || '');
       setManualStreamKey(config.streamKey || '');
+      setYoutubeSelectedVideoNames(Array.isArray(config.videoAssetIds) ? config.videoAssetIds.map(String) : []);
       setManualStartDate(config.startDate || todayString());
       setManualStartTime(config.startTime || timeString(10));
       setManualStopDate(config.stopDate || todayString());
@@ -358,9 +359,25 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
   };
 
   // ── Simpan draft Manual RTMP ──────────────────────────────────────────────
-  const saveManualDraft = async () => {
+  // Durasi live manual (menit) dari jam mulai s/d jam stop; 0 = non-stop
+  const manualDurationMinutes = () => {
+    if (!autoStopEnabled || !manualStartTime || !manualStopTime) return 0;
+    const start = new Date(`${manualStartDate || todayString()}T${manualStartTime}`);
+    const stop = new Date(`${manualStopDate || manualStartDate || todayString()}T${manualStopTime}`);
+    let diff = Math.round((stop.getTime() - start.getTime()) / 60000);
+    if (!Number.isFinite(diff)) return 60;
+    if (diff <= 0) diff += 24 * 60; // jam stop lebih kecil = keesokan harinya
+    return diff;
+  };
+
+  const manualSelectedVideoIds = () => campaignAssets
+    .filter((a) => a.type === 'Video' && (youtubeSelectedVideoNames.includes(String(a.id)) || youtubeSelectedVideoNames.includes(a.name)))
+    .map((a) => a.id);
+
+  const saveManualDraft = async ({ schedule = true } = {}) => {
     setIsSavingDraft(true);
     try {
+      const videoAssetIds = manualSelectedVideoIds();
       const payload = {
         name: manualCampaignName.trim() || `Manual RTMP ${new Date().toLocaleString('id-ID')}`,
         mode: 'Manual (RTMP)',
@@ -369,6 +386,7 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
           platform: manualPlatform,
           rtmpUrl: manualRtmpUrl,
           streamKey: manualStreamKey,
+          videoAssetIds,
           startDate: manualStartDate,
           startTime: manualStartTime,
           stopDate: manualStopDate,
@@ -390,14 +408,15 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
         result = await api.campaigns.create(payload);
       }
       
-      const isScheduled = !!manualStartTime;
+      // Mulai live sekarang (schedule=false) tidak boleh sekaligus membuat jadwal sekali jalan
+      const isScheduled = schedule && !!manualStartTime;
       const autoRecurringSettings = {
         recurringEnabled: isScheduled,
         recurringType: 'once',
         recurringDays: [],
         recurringTime: manualStartTime || '00:00',
         recurringDurationMode: 'fixed',
-        recurringDurationMinutes: autoStopEnabled ? 60 : 0,
+        recurringDurationMinutes: manualDurationMinutes(),
         recurringDurationMin: 30,
         recurringDurationMax: 120,
         recurringEndDate: manualStopDate || '',
@@ -412,6 +431,10 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
         await apiRequest(`/scheduler/campaigns/${result.campaign.id}/schedule`, { method: 'POST' });
         setCampaignMessage(`Kampanye berhasil disimpan dan otomatis dijadwalkan: ${result.campaign?.name}.`);
       } else {
+        // Matikan jadwal lama (jika ada) agar tidak tetap berjalan di server
+        if (result.campaign?.id) {
+          await apiRequest(`/scheduler/campaigns/${result.campaign.id}/unschedule`, { method: 'POST' }).catch(() => {});
+        }
         setCampaignMessage(`Draft disimpan ke SQLite: ${result.campaign?.name}.`);
       }
       
@@ -432,16 +455,18 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
     setCampaignMessage('Menyimpan draft dan menghubungkan FFmpeg...');
     try {
       // 1. Pastikan campaign sudah tersimpan
-      const campaign = await saveManualDraft();
+      const campaign = await saveManualDraft({ schedule: false });
       if (!campaign?.id) {
         setCampaignMessage('⚠ Gagal menyimpan draft campaign. Coba lagi.');
         return;
       }
 
       // 2. Panggil endpoint campaign/:id/start — backend yang urus semua
+      const durationMinutes = manualDurationMinutes();
       const result = await api.campaigns.start(campaign.id, {
         rtmpUrl: manualRtmpUrl,
         streamKey: manualStreamKey,
+        ...(durationMinutes > 0 ? { durationMinutes } : {}),
       });
 
       setActiveStreamId(result.streamId);
@@ -544,54 +569,10 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
       (a.type === 'Images' || a.type === 'Thumbnail')
     );
 
-    try {
-      if (isManualMode) {
-        const summary = `Draft kampanye ${campaignMode} berhasil disiapkan. ${formatManualCampaignSchedule(manualStartDate, manualStartTime, manualStopDate, manualStopTime, autoStopEnabled)}. ${formatSmartStopRule(smartStopEnabled, smartStopViewerThreshold, smartStopDelayMinutes)}. ${formatManualEncoderSettings(manualEncoderMode, manualBitrate, manualFps, manualResolution)}.`;
-        
-        const payload = {
-          name: manualCampaignName.trim() || (editCampaign?.name) || `Manual RTMP ${new Date().toLocaleString('id-ID')}`,
-          mode: campaignMode,
-          status: 'Draft',
-          config: {
-            platform: 'Manual RTMP',
-            startDate: manualStartDate,
-            startTime: manualStartTime,
-            stopDate: manualStopDate,
-            stopTime: manualStopTime,
-            scheduleText: `${manualStartDate} ${manualStartTime}`,
-            autoStopEnabled,
-            smartStopEnabled,
-            smartStopViewerThreshold,
-            smartStopDelayMinutes,
-            recurringHumanize: youtubeSmartHumanizeEnabled,
-            recurringHumanizeMaxMins: youtubeSmartHumanizeMaxMins,
-            encoder: { mode: manualEncoderMode, resolution: manualResolution, bitrate: manualBitrate, fps: manualFps },
-          },
-        };
-        
-        let result;
-        if (lastCampaignIdRef.current) {
-          result = await api.campaigns.update(lastCampaignIdRef.current, payload);
-        } else {
-          result = await api.campaigns.create(payload);
-        }
-        
-        // Save recurring settings if enabled and auto-schedule
-        if (recurringSettings.recurringEnabled && result.campaign?.id) {
-          await apiRequest(`/scheduler/campaigns/${result.campaign.id}/recurring`, { 
-            method: 'PUT', 
-            body: JSON.stringify(recurringSettings) 
-          });
-          await apiRequest(`/scheduler/campaigns/${result.campaign.id}/schedule`, { method: 'POST' });
-          setCampaignMessage(`${summary} Data tersimpan dan kampanye dijadwalkan otomatis.`);
-        } else {
-          setCampaignMessage(`${summary} Data tersimpan ke SQLite.`);
-        }
-        
-        lastCampaignIdRef.current = result.campaign?.id || null;
-        return result.campaign;
-      }
+    // Mode Manual RTMP memakai satu jalur simpan yang sama (berisi RTMP URL, stream key & video)
+    if (isManualMode) return saveManualDraft();
 
+    try {
       const summary = `Draft kampanye ${campaignMode} berhasil disiapkan. ${formatYoutubeScheduleMode(youtubeScheduleType, youtubeDurationMode)}. ${formatYoutubePlaylistSelection(selectedYoutubePlaylist)}. ${formatAssetRotation('Video', selectedVideos.length)}. ${formatAssetRotation('Thumbnail', selectedThumbnails.length)}. ${formatManualCampaignSchedule(youtubeStartDate, youtubeStartTime, youtubeStopDate, youtubeStopTime, youtubeAutoStopEnabled)}. ${formatSmartStopRule(youtubeSmartStopEnabled, youtubeSmartStopViewerThreshold, youtubeSmartStopDelayMinutes)}. ${formatManualEncoderSettings(youtubeEncoderMode, youtubeBitrate, youtubeFps, youtubeResolution)}. ${formatReplayPrivacy(youtubeReplayPrivacy)}. ${formatAutoChatbotSettings(youtubeChatbotEnabled, youtubeChatbotMode, youtubeChatbotInterval, youtubeChatbotMessages)}. ${formatYouTubeCampaignSettings(youtubeMonetizationEnabled, youtubeAiContentAnswer, youtubeTags)}.`;
       
       const payload = {
@@ -689,6 +670,10 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
         await apiRequest(`/scheduler/campaigns/${result.campaign.id}/schedule`, { method: 'POST' });
         setCampaignMessage(`${summary} Data tersimpan dan kampanye otomatis dijadwalkan.`);
       } else {
+        // Jadwal diganti ke "Segera": matikan jadwal lama di server
+        if (result.campaign?.id) {
+          await apiRequest(`/scheduler/campaigns/${result.campaign.id}/unschedule`, { method: 'POST' }).catch(() => {});
+        }
         setCampaignMessage(`${summary} Data tersimpan sebagai Draft.`);
       }
       
@@ -753,11 +738,11 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
                <span className={cx('w-fit rounded-full px-3 py-1 text-xs font-bold', isManualMode ? 'bg-amber-500/10 text-amber-300' : 'bg-emerald-500/10 text-emerald-300')}>{isManualMode ? 'RTMP Manual' : 'YouTube API v3'}</span>
              </div>
              {isManualMode ? <ManualRtmpForm state={manualState} setters={setters} onSaveDraft={saveManualDraft} onStartLive={startManualLive} onStopLive={stopManualLive} isSaving={isSavingDraft} isStarting={isStartingLive} isLive={!!activeStreamId} streamInfo={streamInfo} /> : <YoutubeApiForm state={youtubeState} setters={setters} youtubeChannels={youtubeChannels} availableYoutubePlaylists={availableYoutubePlaylists} selectedYoutubePlaylist={selectedYoutubePlaylist} changeYoutubeChannel={changeYoutubeChannel} />}
-             {showAssetRunner && (
+             {(showAssetRunner || isManualMode) && (
                <div className="mt-8 border-t border-slate-800 pt-8">
                  <h3 className="mb-1 text-lg font-bold text-white">Aset Visual</h3>
-                 <p className="mb-5 text-sm text-slate-400">Pilih sumber video dan thumbnail untuk kampanye ini.</p>
-                 <AssetSelectorPanel state={youtubeState} setters={setters} campaignVideoAssets={campaignVideoAssets} campaignThumbnailAssets={campaignThumbnailAssets} saveCampaignDraft={saveCampaignDraft} isLoadingAssets={isLoadingCampaignAssets} onRefreshAssets={() => loadCampaignAssets('Aset kampanye dimuat ulang dari SQLite.')} />
+                 <p className="mb-5 text-sm text-slate-400">{isManualMode ? 'Pilih video yang akan diputar untuk kampanye ini.' : 'Pilih sumber video dan thumbnail untuk kampanye ini.'}</p>
+                 <AssetSelectorPanel state={youtubeState} setters={setters} campaignVideoAssets={campaignVideoAssets} campaignThumbnailAssets={campaignThumbnailAssets} saveCampaignDraft={isManualMode ? saveManualDraft : saveCampaignDraft} isLoadingAssets={isLoadingCampaignAssets} onRefreshAssets={() => loadCampaignAssets('Aset kampanye dimuat ulang dari SQLite.')} />
                </div>
              )}
            </CardContent>

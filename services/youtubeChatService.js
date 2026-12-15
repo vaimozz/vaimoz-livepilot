@@ -11,6 +11,7 @@
 import { db, logEvent } from '../db/database.js';
 import { youtubeWithTokens } from './youtubeService.js';
 import { getChannelTokens } from './youtubeTokenUtils.js'; // BUG-020 FIX: Shared utility
+import { consumeQuota } from './youtubeQuotaTracker.js';
 
 /**
  * Get live chat ID from broadcast
@@ -21,6 +22,7 @@ export async function getLiveChatId(channelId, broadcastId) {
   const youtube = youtubeWithTokens(tokens);
 
   try {
+    if (tokens.project?.clientId) consumeQuota(tokens.project.clientId, 1);
     const response = await youtube.liveBroadcasts.list({
       part: ['snippet', 'contentDetails'],
       id: [broadcastId],
@@ -50,6 +52,7 @@ export async function sendChatMessage(channelId, liveChatId, message) {
   const youtube = youtubeWithTokens(tokens);
 
   try {
+    if (tokens.project?.clientId) consumeQuota(tokens.project.clientId, 50);
     const response = await youtube.liveChatMessages.insert({
       part: ['snippet'],
       requestBody: {
@@ -147,6 +150,18 @@ export async function banChatUser(channelId, liveChatId, channelIdToBan) {
 
 const activeChatbots = new Map(); // streamId -> { intervalId, config }
 
+const SCHEDULED_MODE = 'Pesan terjadwal (Jam tertentu)';
+
+/**
+ * Petakan pilihan mode dari UI ke mode internal.
+ * 'Pesan berkala' / 'sequential' → berurutan, 'Pesan terjadwal' → jam tertentu, lainnya → acak.
+ */
+export function normalizeChatbotMode(mode) {
+  if (mode === SCHEDULED_MODE) return SCHEDULED_MODE;
+  if (!mode || mode === 'Pesan berkala' || mode === 'sequential') return 'sequential';
+  return 'random';
+}
+
 /**
  * Start automated chatbot for a stream
  */
@@ -159,8 +174,16 @@ export function startChatbot(streamId, config) {
     liveChatId,
     messages = [],
     intervalMinutes = 10,
-    mode = 'sequential', // 'sequential' or 'random'
+    mode = 'sequential', // 'sequential' | 'random' | SCHEDULED_MODE
+    timezone = 'Asia/Jakarta',
   } = config;
+
+  const interval = Number(intervalMinutes);
+  if (mode !== SCHEDULED_MODE && (!Number.isFinite(interval) || interval < 1 || interval > 1440)) {
+    // Interval NaN/0/negatif membuat setInterval berjalan tiap 1 ms → spam chat
+    logEvent('WARN', 'YouTube Chatbot', `Cannot start chatbot: interval tidak valid (${intervalMinutes}) untuk stream ${streamId}`);
+    return false;
+  }
 
   if (!liveChatId) {
     logEvent('WARN', 'YouTube Chatbot', `Cannot start chatbot: no live chat ID for stream ${streamId}`);
@@ -212,7 +235,7 @@ export function startChatbot(streamId, config) {
 
   let intervalId;
 
-  if (mode === 'Pesan terjadwal (Jam tertentu)') {
+  if (mode === SCHEDULED_MODE) {
     // Parse format "19:30 | Halo semua"
     const parsedMessages = messageArray.map(m => {
       const parts = m.split('|');
@@ -228,13 +251,13 @@ export function startChatbot(streamId, config) {
       const now = new Date();
       
       const timeFormatter = new Intl.DateTimeFormat('en-GB', {
-        timeZone: 'Asia/Jakarta',
+        timeZone: timezone,
         hour: '2-digit', minute: '2-digit', hour12: false
       });
       const currentTimeStr = timeFormatter.format(now);
       
-      const dateFormatter = new Intl.DateTimeFormat('en-CA', { 
-        timeZone: 'Asia/Jakarta' 
+      const dateFormatter = new Intl.DateTimeFormat('en-CA', {
+        timeZone: timezone
       });
       const todayStr = dateFormatter.format(now);
 
@@ -263,7 +286,7 @@ export function startChatbot(streamId, config) {
     sendNextMessage();
 
     // Schedule periodic messages
-    const intervalMs = intervalMinutes * 60 * 1000;
+    const intervalMs = interval * 60 * 1000;
     intervalId = setInterval(sendNextMessage, intervalMs);
     logEvent('INFO', 'YouTube Chatbot', `Chatbot started for stream #${streamId}, interval: ${intervalMinutes} minutes`);
   }
@@ -328,7 +351,7 @@ export function getChatbotStatus(streamId) {
     config: {
       intervalMinutes: chatbot.config.intervalMinutes,
       mode: chatbot.config.mode,
-      messageCount: chatbot.config.messages.length,
+      messageCount: Array.isArray(chatbot.config.messages) ? chatbot.config.messages.length : String(chatbot.config.messages || '').split('\n').filter(Boolean).length,
     },
   };
 }

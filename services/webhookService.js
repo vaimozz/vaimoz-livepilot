@@ -71,12 +71,12 @@ async function _dispatchWebhooks(eventType, data) {
 
     let httpStatus = null;
     try {
-      const { default: nodeFetch } = await import('node-fetch');
-      const res = await nodeFetch(wh.url, {
+      // fetch bawaan Node (node-fetch bukan dependency langsung proyek ini)
+      const res = await fetch(wh.url, {
         method: 'POST',
         headers,
         body: payload,
-        timeout: 10000,
+        signal: AbortSignal.timeout(10000),
       });
       httpStatus = res.status;
       logEvent('INFO', 'Webhook', `Webhook #${wh.id} "${wh.name}" → ${wh.url} [${httpStatus}]`);

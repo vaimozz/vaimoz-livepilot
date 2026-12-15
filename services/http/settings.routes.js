@@ -29,13 +29,30 @@ function setSetting(key, value) {
   `).run(key, String(value ?? ''));
 }
 
-const SENSITIVE = ['telegram_bot_token', 'google_client_id', 'google_client_secret'];
+const SENSITIVE = ['telegram_bot_token', 'google_client_secret', 'gemini_api_key'];
+// Nilai rahasia yang disamarkan di GET tidak boleh tertimpa nilai kosong/objek saat disimpan ulang
+const KEEP_IF_EMPTY = new Set(['google_client_id', 'google_client_secret', 'gemini_api_key']);
+
+// Daftar project fallback ditampilkan tanpa clientSecret
+function maskFallbackProjects(value) {
+  try {
+    const list = JSON.parse(value || '[]');
+    if (!Array.isArray(list)) return '[]';
+    return JSON.stringify(list.map(({ clientSecret, ...rest }) => ({ ...rest, hasClientSecret: Boolean(clientSecret) })));
+  } catch {
+    return '[]';
+  }
+}
 
 // ── GET /api/settings ─────────────────────────────────────────────────────────
 settingsRouter.get('/', asyncHandler(async (req, res) => {
   const rows = db.prepare('SELECT key, value, updated_at FROM settings ORDER BY key').all();
   const settings = {};
   for (const row of rows) {
+    if (row.key === 'google_fallback_projects') {
+      settings[row.key] = maskFallbackProjects(row.value);
+      continue;
+    }
     settings[row.key] = SENSITIVE.includes(row.key)
       ? { set: Boolean(row.value), updatedAt: row.updated_at }
       : row.value;
@@ -80,6 +97,20 @@ const SETTINGS_ALLOWLIST = new Set([
   'default_resolution',
 ]);
 
+function mergeFallbackSecrets(value) {
+  let incoming;
+  try { incoming = typeof value === 'string' ? JSON.parse(value) : value; } catch { incoming = []; }
+  if (!Array.isArray(incoming)) incoming = [];
+  let existing = [];
+  try { existing = JSON.parse(getSetting('google_fallback_projects', '[]')); } catch { existing = []; }
+  const merged = incoming.map(({ hasClientSecret, ...p }) => {
+    if (p.clientSecret) return p;
+    const old = Array.isArray(existing) ? existing.find((e) => e.clientId === p.clientId) : null;
+    return old?.clientSecret ? { ...p, clientSecret: old.clientSecret } : p;
+  });
+  return JSON.stringify(merged);
+}
+
 settingsRouter.post('/', asyncHandler(async (req, res) => {
   const updates = req.body;
   if (!updates || typeof updates !== 'object') {
@@ -94,7 +125,15 @@ settingsRouter.post('/', asyncHandler(async (req, res) => {
       rejected.push(key);
       continue;
     }
-    setSetting(key, value);
+    if (KEEP_IF_EMPTY.has(key) && (typeof value !== 'string' || !value.trim())) {
+      continue;
+    }
+    if (key === 'google_fallback_projects') {
+      // Client mengirim daftar tanpa clientSecret (karena disamarkan) → pertahankan secret lama
+      setSetting(key, mergeFallbackSecrets(value));
+    } else {
+      setSetting(key, value);
+    }
     saved.push(key);
   }
   if (saved.length > 0) {

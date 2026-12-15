@@ -9,12 +9,16 @@ services:
     env_file:
       - .env
     volumes:
-      - ./database.sqlite:/app/database.sqlite
+      # Mount DIREKTORI (bukan file tunggal): file -wal/-shm SQLite ikut tersimpan di host,
+      # dan Docker tidak membuat folder bernama database.sqlite jika file belum ada.
+      # Pastikan pemiliknya uid 1001 (user di container): sudo chown -R 1001:1001 data public/uploads
+      - ./data:/app/data
       - ./public/uploads:/app/public/uploads
     environment:
       # Paksa port di dalam container selalu 8787 (konsisten dengan EXPOSE)
       - PORT=8787
       - NODE_ENV=production
+      - DATABASE_PATH=/app/data/database.sqlite
       - CLIENT_ORIGIN=${CLIENT_ORIGIN:-http://localhost:8787}
       - APP_BASE_URL=${APP_BASE_URL:-http://localhost:8787}
       - GOOGLE_REDIRECT_URI=${GOOGLE_REDIRECT_URI:-http://localhost:8787/api/youtube/callback}

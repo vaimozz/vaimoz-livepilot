@@ -5,6 +5,14 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import { serializeStream } from '../../utils/serializers.js';
 
 export const analyticsRouter = Router();
+
+// SQLite CURRENT_TIMESTAMP ("YYYY-MM-DD HH:MM:SS") adalah UTC tanpa penanda zona;
+// new Date() akan membacanya sebagai waktu lokal server → durasi meleset. Normalkan ke UTC.
+function parseDbTime(value) {
+  const str = String(value || '');
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(str)) return new Date(`${str.replace(' ', 'T')}Z`).getTime();
+  return new Date(str).getTime();
+}
 analyticsRouter.use(requireAuth);
 
 // GET /api/analytics
@@ -75,8 +83,8 @@ analyticsRouter.get('/', asyncHandler(async (req, res) => {
     totalComments += s.youtube_comments || 0;
 
     if (s.started_at) {
-      const start = new Date(s.started_at).getTime();
-      const end = s.stopped_at ? new Date(s.stopped_at).getTime() : Date.now();
+      const start = parseDbTime(s.started_at);
+      const end = s.stopped_at ? parseDbTime(s.stopped_at) : Date.now();
       const durationMin = Math.round((end - start) / 60000);
       if (durationMin >= 0) {
         totalDurationMinutes += durationMin;
@@ -120,8 +128,8 @@ analyticsRouter.get('/', asyncHandler(async (req, res) => {
     group.streamsCount += 1;
 
     if (s.started_at) {
-      const start = new Date(s.started_at).getTime();
-      const end = s.stopped_at ? new Date(s.stopped_at).getTime() : Date.now();
+      const start = parseDbTime(s.started_at);
+      const end = s.stopped_at ? parseDbTime(s.stopped_at) : Date.now();
       const durationHours = (end - start) / 3600000;
       if (durationHours > 0) {
         group.watchHours += Number(durationHours.toFixed(2));
@@ -257,8 +265,8 @@ analyticsRouter.get('/export', asyncHandler(async (req, res) => {
   const csvRows = rows.map((s) => {
     let durationMinutes = '';
     if (s.started_at) {
-      const start = new Date(s.started_at).getTime();
-      const end = s.stopped_at ? new Date(s.stopped_at).getTime() : Date.now();
+      const start = parseDbTime(s.started_at);
+      const end = s.stopped_at ? parseDbTime(s.stopped_at) : Date.now();
       const diff = Math.round((end - start) / 60000);
       if (diff >= 0) durationMinutes = diff;
     }

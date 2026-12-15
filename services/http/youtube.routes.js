@@ -4,15 +4,21 @@ import { requireAuth } from '../../middleware/auth.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { serializeYoutubeChannel } from '../../utils/serializers.js';
 import { createBroadcastAndStream, createPlaylist, exchangeCode, getChannelAnalytics, listPlaylists, makeAuthUrl } from '../youtubeService.js';
+import { getProjectByClientId } from '../youtubeQuotaTracker.js';
+import { getChannelTokens } from '../youtubeTokenUtils.js';
+import { readJson } from '../../db/database.js';
 
 export const youtubeRouter = Router();
 
 function tokenFromChannel(row) {
-  return {
-    access_token: row.access_token,
-    refresh_token: row.refresh_token,
-    expiry_date: row.expires_at,
-  };
+  // Pakai project aktif + token yang sesuai project itu (primary atau fallback)
+  return getChannelTokens(row.id);
+}
+
+function hasAnyToken(row) {
+  if (row.refresh_token || row.access_token) return true;
+  const fallbacks = readJson(row.fallback_tokens_json, {});
+  return Object.values(fallbacks).some((t) => t?.refresh_token);
 }
 
 // BUG-H3 FIX: Validasi OAuth state parameter untuk mencegah CSRF attack
@@ -73,6 +79,32 @@ youtubeRouter.get('/callback', asyncHandler(async (req, res) => {
   const avatar = snippet.thumbnails?.default?.url || snippet.thumbnails?.medium?.url || snippet.thumbnails?.high?.url || title.split(/\s+/).slice(0, 2).map((item) => item[0]).join('').toUpperCase() || 'YT';
   const expiresAt = tokens.expiry_date || Date.now() + 3600 * 1000;
 
+  if (!youtubeChannelId) {
+    return res.status(400).send('Akun Google ini tidak memiliki channel YouTube.');
+  }
+
+  // Login lewat project fallback: simpan token ke fallback_tokens_json, JANGAN timpa token project utama
+  const project = projectId ? getProjectByClientId(projectId) : null;
+  if (project && !project.isPrimary) {
+    let row = db.prepare('SELECT id, fallback_tokens_json FROM youtube_channels WHERE youtube_channel_id = ?').get(youtubeChannelId);
+    if (!row) {
+      const ins = db.prepare(`
+        INSERT INTO youtube_channels (youtube_channel_id, title, access_token, refresh_token, expires_at, avatar, is_default, fallback_tokens_json)
+        VALUES (?, ?, '', '', NULL, ?, 0, '{}')
+      `).run(youtubeChannelId, title, avatar);
+      row = { id: ins.lastInsertRowid, fallback_tokens_json: '{}' };
+    }
+    const fallbacks = readJson(row.fallback_tokens_json, {});
+    fallbacks[project.clientId] = {
+      access_token: tokens.access_token || '',
+      refresh_token: tokens.refresh_token || fallbacks[project.clientId]?.refresh_token || '',
+      expires_at: expiresAt,
+    };
+    db.prepare('UPDATE youtube_channels SET title = ?, avatar = ?, fallback_tokens_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(title, avatar, JSON.stringify(fallbacks), row.id);
+    return res.redirect('/settings?youtube_connected=1');
+  }
+
   const exists = db.prepare('SELECT id, refresh_token FROM youtube_channels WHERE youtube_channel_id = ?').get(youtubeChannelId);
   if (exists) {
     // BUG-023 FIX: Jangan timpa refresh_token jika Google tidak mengembalikannya di login ulang
@@ -117,7 +149,15 @@ youtubeRouter.get('/channels', asyncHandler(async (req, res) => {
 }));
 
 youtubeRouter.delete('/channels/:id', asyncHandler(async (req, res) => {
-  db.prepare('DELETE FROM youtube_channels WHERE id = ?').run(Number(req.params.id));
+  const id = Number(req.params.id);
+  if (req.query.force !== '1') {
+    const usedBy = db.prepare('SELECT name, config_json FROM campaigns').all()
+      .filter((c) => String(readJson(c.config_json, {}).youtubeChannelId || '') === String(id));
+    if (usedBy.length > 0) {
+      return res.status(409).json({ error: `Channel masih dipakai oleh kampanye: ${usedBy.map((c) => c.name).join(', ')}.` });
+    }
+  }
+  db.prepare('DELETE FROM youtube_channels WHERE id = ?').run(id);
   res.json({ ok: true });
 }));
 
@@ -131,7 +171,7 @@ youtubeRouter.post('/channels/:id/default', asyncHandler(async (req, res) => {
 youtubeRouter.get('/channels/:id/playlists', asyncHandler(async (req, res) => {
   const row = db.prepare('SELECT * FROM youtube_channels WHERE id = ?').get(Number(req.params.id));
   if (!row) return res.status(404).json({ error: 'Channel YouTube tidak ditemukan.' });
-  if (!row.refresh_token && !row.access_token) {
+  if (!hasAnyToken(row)) {
     const local = db.prepare('SELECT * FROM playlists WHERE channel_id = ? ORDER BY created_at DESC').all(String(row.id));
     return res.json({ playlists: local, source: 'local-db' });
   }
@@ -145,7 +185,7 @@ youtubeRouter.post('/channels/:id/playlists', asyncHandler(async (req, res) => {
   const title = String(req.body.title || req.body.name || '').trim();
   if (!title) return res.status(400).json({ error: 'Nama playlist wajib diisi.' });
 
-  if (!row.refresh_token && !row.access_token) {
+  if (!hasAnyToken(row)) {
     const result = db.prepare('INSERT INTO playlists (channel_id, name, type, privacy, item_ids_json) VALUES (?, ?, ?, ?, ?)')
       .run(String(row.id), title, 'YouTube', req.body.privacyStatus || 'Private', '[]');
     return res.status(201).json({ playlist: { id: result.lastInsertRowid, title, source: 'local-db' } });
@@ -162,14 +202,15 @@ youtubeRouter.post('/channels/:id/playlists', asyncHandler(async (req, res) => {
 youtubeRouter.post('/channels/:id/broadcasts', asyncHandler(async (req, res) => {
   const row = db.prepare('SELECT * FROM youtube_channels WHERE id = ?').get(Number(req.params.id));
   if (!row) return res.status(404).json({ error: 'Channel YouTube tidak ditemukan.' });
-  if (!row.refresh_token && !row.access_token) return res.status(400).json({ error: 'Channel ini belum punya token OAuth YouTube asli.' });
+  if (!hasAnyToken(row)) return res.status(400).json({ error: 'Channel ini belum punya token OAuth YouTube asli.' });
   const result = await createBroadcastAndStream(tokenFromChannel(row), req.body);
   res.status(201).json(result);
 }));
 
 youtubeRouter.get('/channels/:id/analytics', asyncHandler(async (req, res) => {
   if (req.params.id === 'all') {
-    const rows = db.prepare('SELECT * FROM youtube_channels WHERE refresh_token != "" OR access_token != ""').all();
+    // Catatan: literal string SQLite wajib kutip tunggal (better-sqlite3 menolak "")
+    const rows = db.prepare('SELECT * FROM youtube_channels').all().filter(hasAnyToken);
     if (rows.length === 0) return res.status(400).json({ error: 'Tidak ada channel YouTube yang terhubung.' });
     
     const aggregated = {
@@ -184,7 +225,13 @@ youtubeRouter.get('/channels/:id/analytics', asyncHandler(async (req, res) => {
     
     const days = parseInt(req.query.days, 10) || 28;
     for (const row of rows) {
-      const analytics = await getChannelAnalytics(tokenFromChannel(row), String(row.id), days);
+      let analytics;
+      try {
+        analytics = await getChannelAnalytics(tokenFromChannel(row), String(row.id), days);
+      } catch (e) {
+        console.warn(`[YouTube Analytics] Channel #${row.id} dilewati: ${e.message}`);
+        continue;
+      }
       aggregated.subscribers += (analytics.subscribers || 0);
       aggregated.totalViews += (analytics.totalViews || 0);
       aggregated.estimatedRevenue += (analytics.estimatedRevenue || 0);
@@ -212,8 +259,8 @@ youtubeRouter.get('/channels/:id/analytics', asyncHandler(async (req, res) => {
 
   const row = db.prepare('SELECT * FROM youtube_channels WHERE id = ?').get(Number(req.params.id));
   if (!row) return res.status(404).json({ error: 'Channel YouTube tidak ditemukan.' });
-  if (!row.refresh_token && !row.access_token) return res.status(400).json({ error: 'Channel ini belum punya token OAuth YouTube asli.' });
-  
+  if (!hasAnyToken(row)) return res.status(400).json({ error: 'Channel ini belum punya token OAuth YouTube asli.' });
+
   const days = parseInt(req.query.days, 10) || 28;
   const analytics = await getChannelAnalytics(tokenFromChannel(row), String(row.id), days);
   res.json(analytics);

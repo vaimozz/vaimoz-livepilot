@@ -19,16 +19,19 @@ schedulerRouter.post('/campaigns/:id/schedule', asyncHandler(async (req, res) =>
   const row = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(Number(req.params.id));
   if (!row) return res.status(404).json({ error: 'Kampanye tidak ditemukan.' });
   
-  db.prepare("UPDATE campaigns SET status = 'Scheduled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(row.id);
   const result = scheduleCampaign({ ...row, status: 'Scheduled' });
-  
+  if (result.error) return res.status(400).json(result);
+  db.prepare("UPDATE campaigns SET status = 'Scheduled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(row.id);
+
   res.json(result);
 }));
 
 // Unschedule a campaign
 schedulerRouter.post('/campaigns/:id/unschedule', asyncHandler(async (req, res) => {
-  const stopped = stopScheduledCampaign(req.params.id);
-  db.prepare("UPDATE campaigns SET status = 'Draft', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(Number(req.params.id));
+  const id = Number(req.params.id);
+  const stopped = stopScheduledCampaign(id);
+  // recurring_enabled ikut dimatikan agar jadwal tidak hidup lagi setelah server restart
+  db.prepare("UPDATE campaigns SET status = CASE WHEN status = 'Aktif' THEN status ELSE 'Draft' END, recurring_enabled = 0, next_execution_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(id);
   res.json({ stopped });
 }));
 
@@ -112,9 +115,11 @@ schedulerRouter.put('/campaigns/:id/recurring', asyncHandler(async (req, res) =>
     campaignId
   );
   
-  // If campaign is scheduled, reschedule with new settings
-  if (campaign.status === 'Scheduled') {
-    stopScheduledCampaign(campaignId);
+  // If campaign is scheduled, reschedule with new settings (atau matikan jika recurring dimatikan)
+  stopScheduledCampaign(campaignId);
+  if (!recurringEnabled && campaign.status === 'Scheduled') {
+    db.prepare("UPDATE campaigns SET status = 'Draft', next_execution_at = NULL WHERE id = ?").run(campaignId);
+  } else if (campaign.status === 'Scheduled') {
     const updatedCampaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(campaignId);
     scheduleCampaign(updatedCampaign);
   }

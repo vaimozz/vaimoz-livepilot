@@ -4,7 +4,7 @@
  * Service untuk mengelola lifecycle YouTube live broadcast:
  * - Create broadcast & stream
  * - Bind broadcast ke stream
- * - Transition broadcast status (testing â†’ live)
+ * - Transition broadcast status (testing → live)
  * - Upload thumbnail
  * - Add to playlist
  * - Stop broadcast
@@ -99,7 +99,9 @@ export async function createYoutubeLiveBroadcast(options) {
   const broadcast = broadcastResponse.data;
   logEvent('INFO', 'YouTube Live', `Broadcast created: ${broadcast.id}`);
 
-  // 2. Create stream
+  // 2-3. Create stream & bind. Jika gagal, hapus broadcast agar tidak ada broadcast yatim.
+  let stream;
+  try {
   const streamResponse = await youtube.liveStreams.insert({
     part: ['snippet', 'cdn', 'status'],
     requestBody: {
@@ -114,7 +116,7 @@ export async function createYoutubeLiveBroadcast(options) {
     },
   });
 
-  const stream = streamResponse.data;
+  stream = streamResponse.data;
   logEvent('INFO', 'YouTube Live', `Stream created: ${stream.id}`);
 
   // 3. Bind broadcast to stream
@@ -123,6 +125,12 @@ export async function createYoutubeLiveBroadcast(options) {
     id: broadcast.id,
     streamId: stream.id,
   });
+  } catch (error) {
+    logEvent('ERROR', 'YouTube Live', `Gagal menyiapkan stream untuk broadcast ${broadcast.id}, membersihkan: ${error.message}`);
+    await youtube.liveBroadcasts.delete({ id: broadcast.id }).catch(() => {});
+    if (stream?.id) await youtube.liveStreams.delete({ id: stream.id }).catch(() => {});
+    throw error;
+  }
 
   logEvent('INFO', 'YouTube Live', `Broadcast ${broadcast.id} bound to stream ${stream.id}`);
 
@@ -136,30 +144,29 @@ export async function createYoutubeLiveBroadcast(options) {
       await new Promise(resolve => setTimeout(resolve, 3000));
       
       const videoResponse = await youtube.videos.list({
-        part: ['snippet', 'status'],
+        part: ['snippet'],
         id: [broadcast.id]
       });
+      if (tokens.project?.clientId) consumeQuota(tokens.project.clientId, 1);
       
       if (videoResponse.data.items && videoResponse.data.items.length > 0) {
         videoFound = true;
         const video = videoResponse.data.items[0];
-        const videoSnippet = video.snippet;
-        const videoStatus = video.status;
-        
+        const videoSnippet = video.snippet || {};
+
+        // Hanya field snippet yang bisa ditulis; status tidak dikirim ulang agar tidak menimpa
+        // field read-only / privacy yang sudah diset di broadcast.
         await youtube.videos.update({
-          part: ['snippet', 'status'],
+          part: ['snippet'],
           requestBody: {
             id: broadcast.id,
             snippet: {
-              ...videoSnippet,
-              categoryId: categoryId,
+              title: videoSnippet.title,
+              description: videoSnippet.description,
+              defaultLanguage: videoSnippet.defaultLanguage,
+              categoryId: String(categoryId || '10'),
               tags: Array.isArray(tags) ? tags : String(tags || '').split(',').map(t => t.trim()).filter(Boolean),
             },
-            status: {
-               ...videoStatus,
-               // Coba injeksi alteredContent jika API mendukung, jika tidak akan diabaikan
-               ...(options.aiContentAnswer === 'Ya' ? { selfDeclaredMadeForKids: false } : {}) 
-            }
           }
         });
         logEvent('INFO', 'YouTube Live', `Updated categoryId and tags for video ${broadcast.id}`);
@@ -223,7 +230,7 @@ export async function transitionBroadcastToLive(channelId, broadcastId) {
         broadcastStatus: 'live',
         id: broadcastId,
       });
-      logEvent('INFO', 'YouTube Live', `Broadcast ${broadcastId} â†’ live`);
+      logEvent('INFO', 'YouTube Live', `Broadcast ${broadcastId} → live`);
       return response.data;
     }
 
@@ -234,7 +241,7 @@ export async function transitionBroadcastToLive(channelId, broadcastId) {
         broadcastStatus: 'testing',
         id: broadcastId,
       });
-      logEvent('INFO', 'YouTube Live', `Broadcast ${broadcastId} â†’ testing`);
+      logEvent('INFO', 'YouTube Live', `Broadcast ${broadcastId} → testing`);
       await new Promise(resolve => setTimeout(resolve, 5000));
 
       const response = await youtube.liveBroadcasts.transition({
@@ -242,11 +249,11 @@ export async function transitionBroadcastToLive(channelId, broadcastId) {
         broadcastStatus: 'live',
         id: broadcastId,
       });
-      logEvent('INFO', 'YouTube Live', `Broadcast ${broadcastId} â†’ live`);
+      logEvent('INFO', 'YouTube Live', `Broadcast ${broadcastId} → live`);
       return response.data;
     }
 
-    // For any other status (created, liveStarting, etc.) â€” throw to caller
+    // For any other status (created, liveStarting, etc.) — throw to caller
     throw new Error(`Invalid transition: broadcast is in status '${currentStatus}', cannot transition to live yet`);
 
   } catch (error) {
@@ -270,6 +277,7 @@ export async function uploadBroadcastThumbnail(channelId, broadcastId, thumbnail
   logEvent('INFO', 'YouTube Live', `Uploading thumbnail for broadcast ${broadcastId}`);
 
   try {
+    if (tokens.project?.clientId) consumeQuota(tokens.project.clientId, 50);
     const response = await youtube.thumbnails.set({
       videoId: broadcastId,
       media: {
@@ -297,6 +305,7 @@ export async function addBroadcastToPlaylist(channelId, broadcastId, playlistId)
   logEvent('INFO', 'YouTube Live', `Adding broadcast ${broadcastId} to playlist ${playlistId}`);
 
   try {
+    if (tokens.project?.clientId) consumeQuota(tokens.project.clientId, 50);
     const response = await youtube.playlistItems.insert({
       part: ['snippet'],
       requestBody: {
@@ -328,6 +337,7 @@ export async function completeBroadcast(channelId, broadcastId) {
   logEvent('INFO', 'YouTube Live', `Completing broadcast ${broadcastId}`);
 
   try {
+    if (tokens.project?.clientId) consumeQuota(tokens.project.clientId, 50);
     const response = await youtube.liveBroadcasts.transition({
       part: ['id', 'status'],
       broadcastStatus: 'complete',
@@ -354,6 +364,7 @@ export async function getBroadcastStatus(channelId, broadcastId) {
       part: ['id', 'snippet', 'status', 'contentDetails'],
       id: [broadcastId],
     });
+    if (tokens.project?.clientId) consumeQuota(tokens.project.clientId, 1);
 
     return response.data.items?.[0] || null;
   } catch (error) {
@@ -374,16 +385,19 @@ export async function cleanupFailedStream(channelId, broadcastId, streamId) {
       const current = await getBroadcastStatus(channelId, broadcastId);
       const status = current?.status?.lifeCycleStatus;
       
-      if (status === 'live') {
-        logEvent('INFO', 'YouTube Live', `Broadcast ${broadcastId} is live, transitioning to complete`);
+      if (status === 'live' || status === 'testing') {
+        logEvent('INFO', 'YouTube Live', `Broadcast ${broadcastId} is ${status}, transitioning to complete`);
         await youtube.liveBroadcasts.transition({
           part: ['id', 'status'],
           broadcastStatus: 'complete',
           id: broadcastId,
         });
-      } else if (status !== 'complete' && status !== 'revoked') {
+      } else if (status === 'created' || status === 'ready') {
+        // Hanya broadcast yang belum pernah tayang yang dihapus (tidak ada rekaman yang hilang)
         logEvent('INFO', 'YouTube Live', `Broadcast ${broadcastId} is ${status}, deleting...`);
         await youtube.liveBroadcasts.delete({ id: broadcastId });
+      } else if (status) {
+        logEvent('INFO', 'YouTube Live', `Broadcast ${broadcastId} berstatus ${status}, dibiarkan.`);
       }
     }
 
@@ -451,87 +465,60 @@ export async function updateBroadcastMetadata(channelId, broadcastId, updates) {
 }
 
 /**
- * Start a YouTube Live campaign programmatically (used by Scheduler)
- * Mirrors the logic of POST /campaigns/:id/start-youtube-live
+ * Start a YouTube Live campaign. Dipakai oleh tombol Start (route) dan Scheduler,
+ * sehingga keduanya punya perilaku yang sama.
  */
 export async function startYoutubeLiveCampaign(campaignId, options = {}) {
-  // Import these here to avoid circular deps at module load time
   const { startFfmpegStream } = await import('./ffmpegRunner.js');
-  const { notifyBroadcastLive } = await import('./telegramService.js');
-  const { getLiveChatId, startChatbot } = await import('./youtubeChatService.js');
+  const { getLiveChatId, startChatbot, normalizeChatbotMode } = await import('./youtubeChatService.js');
   const { startStreamMonitoring } = await import('./youtubeAnalyticsService.js');
+  const { pickCampaignVideo, pickCampaignThumbnail, pickCampaignTitle } = await import('../utils/campaignAssets.js');
 
   const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(Number(campaignId));
-  if (!campaign) throw new Error(`Kampanye #${campaignId} tidak ditemukan.`);
+  if (!campaign) throw Object.assign(new Error(`Kampanye #${campaignId} tidak ditemukan.`), { status: 404 });
 
   let cfg = {};
   try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
 
-  const youtubeChannelId = cfg.youtubeChannelId || cfg.channelId;
-  if (!youtubeChannelId) throw new Error('YouTube channel belum dipilih di config kampanye.');
+  const youtubeChannelId = cfg.youtubeChannelId || cfg.channelId || options.channelIdOverride;
+  if (!youtubeChannelId) throw Object.assign(new Error('YouTube channel belum dipilih. Pilih channel di form kampanye.'), { status: 400 });
 
-  // â”€â”€ Pilih VIDEO â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-  const videoIds = Array.isArray(cfg.videoAssetIds) ? cfg.videoAssetIds.map(Number).filter(Boolean) : [];
-  let chosenVideo = null;
-  if (videoIds.length > 0) {
-    const pl = videoIds.map(() => '?').join(', ');
-    const candidates = db.prepare(`SELECT * FROM assets WHERE id IN (${pl}) AND type = 'Video'`).all(...videoIds);
-    if (candidates.length > 0) chosenVideo = candidates[Math.floor(Math.random() * candidates.length)];
-  }
-  if (!chosenVideo) chosenVideo = db.prepare("SELECT * FROM assets WHERE type = 'Video' ORDER BY RANDOM() LIMIT 1").get();
-  if (!chosenVideo) throw new Error('Tidak ada video di Pustaka Aset.');
-
-  // â”€â”€ Pilih THUMBNAIL â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-  // ── Pilih THUMBNAIL ──────────────────────────────────────────────────────────
-  const thumbIds = Array.isArray(cfg.thumbnailAssetIds) ? cfg.thumbnailAssetIds.map(Number).filter(Boolean) : [];
-  let chosenThumbnail = null;
-  if (thumbIds.length > 0) {
-    const pl = thumbIds.map(() => '?').join(', ');
-    const thumbs = db.prepare(`SELECT * FROM assets WHERE id IN (${pl})`).all(...thumbIds);
-    if (thumbs.length > 0) chosenThumbnail = thumbs[Math.floor(Math.random() * thumbs.length)];
-  }
+  // Video & thumbnail hanya dari pilihan user (tanpa fallback acak ke seluruh pustaka)
+  const chosenVideo = pickCampaignVideo(cfg);
   const thumbnailMode = cfg.thumbnailMode || cfg.youtubeThumbnailMode || 'Rotasi otomatis';
-  if (!chosenThumbnail && thumbnailMode !== 'Tanpa thumbnail' && thumbnailMode !== 'Auto Generate via Gemini AI') {
-    // BUG FIX: Do not pick random thumbnail from all images if user forgot to select one
-    chosenThumbnail = null;
+  const chosenThumbnail = thumbnailMode === 'Tanpa thumbnail' ? null : pickCampaignThumbnail(cfg);
+  if (thumbnailMode === 'Auto Generate via Gemini AI' && !chosenThumbnail) {
+    logEvent('WARN', 'YouTube Live', 'Mode thumbnail "Auto Generate via Gemini AI" belum tersedia; broadcast dibuat tanpa thumbnail kustom.');
   }
 
-  // ── Pilih JUDUL ─────────────────────────────────────────────────────────────
-  const titles = String(cfg.youtubeLiveTitles || cfg.liveTitles || '').split('\n').map(t => t.trim()).filter(Boolean);
-  const chosenTitleRaw = titles.length > 0 ? titles[Math.floor(Math.random() * titles.length)] : campaign.name;
-  let chosenTitle = parseSpintax(chosenTitleRaw);
+  let chosenTitle = parseSpintax(pickCampaignTitle(cfg.youtubeLiveTitles || cfg.liveTitles, campaign.name));
   if (chosenTitle.length > 100) chosenTitle = chosenTitle.substring(0, 97) + '...';
-  
   let chosenDescription = parseSpintax(cfg.youtubeDescription || cfg.description || '');
   if (chosenDescription.length > 5000) chosenDescription = chosenDescription.substring(0, 4997) + '...';
 
-  // ── Auto Generate Gemini Thumbnail (dihapus sesuai permintaan pengguna) ──────
+  logEvent('INFO', 'YouTube Live', `Memulai YouTube Live untuk kampanye #${campaignId}: ${chosenTitle}`);
 
-  // ── Buat broadcast YouTube ───────────────────────────────────────────────────
-  logEvent('INFO', 'Scheduler', `Scheduler memulai YouTube Live untuk kampanye #${campaignId}: ${chosenTitle}`);
-
-  const privacySetting = cfg.youtubePrivacy || cfg.privacy || 'Publik';
+  const privacySetting = String(cfg.youtubePrivacy || cfg.privacy || 'Publik').toLowerCase();
   const broadcastData = await createYoutubeLiveBroadcast({
     channelId: youtubeChannelId,
     title: chosenTitle,
     description: chosenDescription,
     categoryId: cfg.categoryId || cfg.youtubeCategoryId || '10',
     tags: cfg.youtubeTags || cfg.tags || '',
-    aiContentAnswer: cfg.youtubeAiContentAnswer || cfg.aiContentAnswer || '',
-    privacyStatus: privacySetting.toLowerCase() === 'publik' ? 'public'
-                  : privacySetting.toLowerCase() === 'tidak publik' ? 'unlisted' : 'private',
+    privacyStatus: privacySetting === 'publik' ? 'public' : privacySetting === 'tidak publik' ? 'unlisted' : 'private',
+    scheduledStartTime: options.scheduledStartTime || null,
     enableAutoStart: true,
-    enableAutoStop: cfg.youtubeAutoStopEnabled !== false,
+    enableAutoStop: (cfg.youtubeAutoStopEnabled ?? cfg.autoStopEnabled ?? true) !== false,
     recordFromStart: true,
     frameRate: (() => {
-      let fps = String(cfg.encoder?.frameRate || cfg.encoder?.fps || 'variable').toLowerCase();
+      const fps = String(cfg.encoder?.frameRate || cfg.encoder?.fps || 'variable').toLowerCase();
       if (fps.includes('ikut') || fps.includes('sumber')) return 'variable';
       if (fps.includes('60') || fps.includes('50')) return '60fps';
       if (fps.includes('30') || fps.includes('25') || fps.includes('24')) return '30fps';
       return 'variable';
     })(),
     resolution: (() => {
-      let res = String(cfg.encoder?.resolution || 'variable').toLowerCase();
+      const res = String(cfg.encoder?.resolution || 'variable').toLowerCase();
       if (res.includes('ikut') || res.includes('sumber')) return 'variable';
       if (res.includes('2160') || res.includes('4k')) return '2160p';
       if (res.includes('1440') || res.includes('2k')) return '1440p';
@@ -546,68 +533,81 @@ export async function startYoutubeLiveCampaign(campaignId, options = {}) {
 
   const { rtmpUrl, streamKey, broadcastId, streamId, watchUrl } = broadcastData;
 
-  // â”€â”€ Upload thumbnail â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   if (chosenThumbnail?.path) {
     try { await uploadBroadcastThumbnail(youtubeChannelId, broadcastId, chosenThumbnail.path); }
-    catch (e) { logEvent('WARN', 'Scheduler', `Thumbnail upload gagal: ${e.message}`); }
+    catch (e) { logEvent('WARN', 'YouTube Live', `Thumbnail upload gagal: ${e.message}`); }
   }
 
-  // â”€â”€ Add ke playlist â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const playlistId = cfg.youtubePlaylistId || cfg.playlist?.id;
   if (playlistId) {
     try { await addBroadcastToPlaylist(youtubeChannelId, broadcastId, playlistId); }
-    catch (e) { logEvent('WARN', 'Scheduler', `Add to playlist gagal: ${e.message}`); }
+    catch (e) { logEvent('WARN', 'YouTube Live', `Add to playlist gagal: ${e.message}`); }
   }
 
-  // â”€â”€ Update status kampanye â†’ Aktif â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-  db.prepare("UPDATE campaigns SET status = 'Aktif', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(campaignId);
+  let started;
+  try {
+    started = startFfmpegStream({
+      campaignId: campaign.id,
+      platform: 'YouTube API',
+      inputPath: chosenVideo.path,
+      rtmpUrl,
+      streamKey,
+      encoder: cfg.encoder || {},
+      durationMinutes: options.durationMinutes,
+    });
+  } catch (err) {
+    // FFmpeg gagal dijalankan → jangan tinggalkan broadcast yatim di channel
+    await cleanupFailedStream(youtubeChannelId, broadcastId, streamId);
+    throw err;
+  }
 
-  // â”€â”€ Start FFmpeg â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-  const started = startFfmpegStream({
-    campaignId,
-    platform: 'YouTube API',
-    inputPath: chosenVideo.path,
-    rtmpUrl,
-    streamKey,
-    encoder: cfg.encoder || {},
-    durationMinutes: options.durationMinutes,
-  });
+  // Status 'Aktif' baru diset setelah FFmpeg berhasil dijalankan
+  db.prepare("UPDATE campaigns SET status = 'Aktif', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(campaign.id);
 
-  // â”€â”€ Simpan data stream â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   try {
     db.prepare(`UPDATE streams SET chosen_video_id=?, chosen_thumbnail_id=?, chosen_title=?, youtube_broadcast_id=?, youtube_stream_id=?, youtube_watch_url=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`)
       .run(chosenVideo.id ?? null, chosenThumbnail?.id ?? null, chosenTitle, broadcastId, streamId, watchUrl, started.streamId);
-  } catch (e) { logEvent('WARN', 'Scheduler', `Simpan stream info gagal: ${e.message}`); }
+  } catch (e) { logEvent('WARN', 'YouTube Live', `Simpan stream info gagal: ${e.message}`); }
 
-  // â”€â”€ Live chat & monitoring â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   let liveChatId = null;
   try {
     liveChatId = await getLiveChatId(youtubeChannelId, broadcastId);
     if (liveChatId) db.prepare('UPDATE streams SET youtube_live_chat_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?').run(liveChatId, started.streamId);
-  } catch (e) { logEvent('WARN', 'Scheduler', `Get live chat ID gagal: ${e.message}`); }
+  } catch (e) { logEvent('WARN', 'YouTube Live', `Get live chat ID gagal: ${e.message}`); }
 
   try {
-    startStreamMonitoring(started.streamId, { channelId: youtubeChannelId, broadcastId, youtubeStreamId: streamId, intervalSeconds: 30 });
-  } catch (e) { logEvent('WARN', 'Scheduler', `Start monitoring gagal: ${e.message}`); }
+    startStreamMonitoring(started.streamId, { channelId: youtubeChannelId, broadcastId, youtubeStreamId: streamId });
+  } catch (e) { logEvent('WARN', 'YouTube Live', `Start monitoring gagal: ${e.message}`); }
 
   if (cfg.chatbot?.enabled && liveChatId) {
     try {
       startChatbot(started.streamId, {
-        channelId: youtubeChannelId, liveChatId,
+        channelId: youtubeChannelId,
+        liveChatId,
         messages: cfg.chatbot.messages || [],
-        intervalMinutes: parseInt(cfg.chatbot.interval || '10'),
-        mode: cfg.chatbot.mode === 'Pesan terjadwal (Jam tertentu)' ? cfg.chatbot.mode : (cfg.chatbot.mode === 'Pesan berkala' ? 'sequential' : 'random'),
+        intervalMinutes: parseInt(cfg.chatbot.interval || '10', 10),
+        mode: normalizeChatbotMode(cfg.chatbot.mode),
+        timezone: campaign.recurring_timezone || 'Asia/Jakarta',
       });
-    } catch (e) { logEvent('WARN', 'Scheduler', `Start chatbot gagal: ${e.message}`); }
+    } catch (e) { logEvent('WARN', 'YouTube Chatbot', `Start chatbot gagal: ${e.message}`); }
   }
 
-  // â”€â”€ Pantau status broadcast hingga LIVE (enableAutoStart mode) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   pollUntilLiveAndNotify(youtubeChannelId, broadcastId, campaign.name, watchUrl, chosenTitle, 12, 15);
 
-  logEvent('INFO', 'Scheduler', `Kampanye #${campaignId} berhasil dimulai oleh scheduler. Broadcast: ${broadcastId}`);
-  return { streamId: started.streamId, broadcastId, watchUrl };
+  logEvent('INFO', 'Kampanye', `Kampanye #${campaignId} live di YouTube. Video: ${chosenVideo.name}, Broadcast: ${broadcastId}`);
+  return {
+    streamId: started.streamId,
+    pid: started.pid,
+    broadcastId,
+    youtubeStreamId: streamId,
+    watchUrl,
+    liveChatId,
+    chosenTitle,
+    chosenVideo: { id: chosenVideo.id, name: chosenVideo.name },
+    chosenThumbnail: chosenThumbnail ? { id: chosenThumbnail.id, name: chosenThumbnail.name } : null,
+  };
 }
-// â”€â”€ Helper: Poll broadcast status until LIVE (for enableAutoStart=true broadcasts) â”€â”€
+// ── Helper: Poll broadcast status until LIVE (for enableAutoStart=true broadcasts) ──
 export async function pollUntilLiveAndNotify(channelId, broadcastId, campaignName, watchUrl, title, maxRetries = 12, intervalSeconds = 15) {
   const { notifyBroadcastLive } = await import('./telegramService.js');
   let attempt = 0;

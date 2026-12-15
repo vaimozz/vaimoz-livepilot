@@ -43,7 +43,7 @@ apikeysRouter.post('/', asyncHandler(async (req, res) => {
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'Nama API key wajib diisi.' });
   }
-  const validPerms = permissions.filter((p) => VALID_PERMISSIONS.includes(p));
+  const validPerms = Array.isArray(permissions) ? permissions.filter((p) => VALID_PERMISSIONS.includes(p)) : [];
   if (validPerms.length === 0) {
     return res.status(400).json({ error: 'Pilih minimal satu permission: read atau write.' });
   }
@@ -80,12 +80,12 @@ apikeysRouter.patch('/:id', asyncHandler(async (req, res) => {
 
   const { name, permissions, isActive } = req.body;
 
-  const newName = name !== undefined ? name.trim() : existing.name;
+  const newName = name !== undefined ? String(name).trim() : existing.name;
   if (!newName) return res.status(400).json({ error: 'Nama tidak boleh kosong.' });
 
   let permissionsJson = existing.permissions_json;
   if (permissions !== undefined) {
-    const validPerms = permissions.filter((p) => VALID_PERMISSIONS.includes(p));
+    const validPerms = Array.isArray(permissions) ? permissions.filter((p) => VALID_PERMISSIONS.includes(p)) : [];
     if (validPerms.length === 0) return res.status(400).json({ error: 'Pilih minimal satu permission.' });
     permissionsJson = JSON.stringify(validPerms);
   }

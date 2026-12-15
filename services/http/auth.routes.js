@@ -7,6 +7,43 @@ import { serializeUser } from '../../utils/serializers.js';
 
 export const authRouter = Router();
 
+// ── Rate limit login: hanya percobaan GAGAL yang dihitung, per IP dan per username ──
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const MAX_FAILS_PER_IP = 20;
+const MAX_FAILS_PER_USER = 10;
+const loginFailures = new Map(); // key -> { count, resetAt }
+
+function failureEntry(key) {
+  const now = Date.now();
+  const entry = loginFailures.get(key);
+  if (!entry || now > entry.resetAt) return { count: 0, resetAt: now + LOGIN_WINDOW_MS };
+  return entry;
+}
+
+function isLoginBlocked(ip, username) {
+  return failureEntry(`ip:${ip}`).count >= MAX_FAILS_PER_IP
+    || failureEntry(`user:${username.toLowerCase()}:${ip}`).count >= MAX_FAILS_PER_USER;
+}
+
+function recordLoginFailure(ip, username) {
+  for (const key of [`ip:${ip}`, `user:${username.toLowerCase()}:${ip}`]) {
+    const entry = failureEntry(key);
+    entry.count += 1;
+    loginFailures.set(key, entry);
+  }
+}
+
+function clearLoginFailures(ip, username) {
+  loginFailures.delete(`user:${username.toLowerCase()}:${ip}`);
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of loginFailures.entries()) {
+    if (now > entry.resetAt) loginFailures.delete(key);
+  }
+}, 30 * 60 * 1000).unref();
+
 function getUserByUsername(username) {
   return db.prepare('SELECT * FROM users WHERE username = ?').get(username);
 }
@@ -72,10 +109,18 @@ authRouter.post('/login', asyncHandler(async (req, res) => {
   const password = String(req.body.password || '');
   if (!username || !password) return res.status(400).json({ error: 'Username dan password wajib diisi.' });
 
+  const ip = req.ip || 'unknown';
+  if (isLoginBlocked(ip, username)) {
+    return res.status(429).json({ error: 'Terlalu banyak percobaan login gagal. Coba lagi dalam 15 menit.' });
+  }
+
   const user = getUserByUsername(username);
-  if (!user) return res.status(401).json({ error: 'Username atau password salah.' });
-  const ok = await bcrypt.compare(password, user.password_hash);
-  if (!ok) return res.status(401).json({ error: 'Username atau password salah.' });
+  const ok = user ? await bcrypt.compare(password, user.password_hash) : false;
+  if (!ok) {
+    recordLoginFailure(ip, username);
+    return res.status(401).json({ error: 'Username atau password salah.' });
+  }
+  clearLoginFailures(ip, username);
 
   const token = signToken(user);
   res.json({ token, user: serializeUser(user) });
@@ -96,12 +141,14 @@ authRouter.patch('/me', requireAuth, asyncHandler(async (req, res) => {
     if (passwordError) return res.status(400).json({ error: passwordError });
 
     const passwordHash = await bcrypt.hash(password, 12); // cost factor 12
-    db.prepare('UPDATE users SET display_name = ?, password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .run(displayName, passwordHash, req.user.id);
+    // password_changed_at membuat semua token lama (sesi lain) tidak berlaku
+    db.prepare('UPDATE users SET display_name = ?, password_hash = ?, password_changed_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(displayName, passwordHash, Date.now(), req.user.id);
   } else {
     db.prepare('UPDATE users SET display_name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(displayName, req.user.id);
   }
 
   const user = db.prepare('SELECT id, username, display_name, created_at, updated_at FROM users WHERE id = ?').get(req.user.id);
-  res.json({ user: serializeUser(user) });
+  // Saat password diganti, kirim token baru agar sesi saat ini tetap login
+  res.json({ user: serializeUser(user), ...(password ? { token: signToken(user) } : {}) });
 }));
