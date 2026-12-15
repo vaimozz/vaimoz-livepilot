@@ -94,6 +94,55 @@ npm start       # jalankan server production
 
 ## Instalasi di VPS/Server
 
+### Cara Cepat: Satu Perintah (disarankan)
+
+Di VPS baru (Ubuntu 22.04/24.04 atau Debian 12), login sebagai root lalu jalankan:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vaimozz/vaimoz-livepilot/main/install.sh | sudo bash
+```
+
+Installer akan memasang Node.js, FFmpeg, PM2, Nginx, firewall, swap (jika RAM kecil), SSL (jika ada domain), lalu menampilkan URL dan password admin. Setelah itu tersedia perintah `livepilot`:
+
+```bash
+livepilot update | backup | logs | status | restart | password
+sudo livepilot export            # arsipkan semua data VPS ini ke satu file .tar
+sudo livepilot import FILE.tar   # pulihkan arsip
+sudo livepilot pull IP_VPS_LAMA  # tarik data langsung dari VPS lain lewat SSH
+```
+
+### Pindah ke VPS Baru (gonta-ganti VPS)
+
+Database, video/thumbnail/audio, `.env`, akun YouTube yang sudah terhubung, campaign dan jadwal semuanya ikut pindah.
+
+**Cara 1, VPS lama masih hidup (paling mudah).** Di VPS baru jalankan installer seperti biasa, lalu isi IP VPS lama saat ditanya `Pindah dari VPS lama?`. Masukkan password root VPS lama saat diminta. Tidak perlu memasang apa pun di VPS lama. Versi tanpa pertanyaan:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vaimozz/vaimoz-livepilot/main/install.sh | sudo OLD_VPS=root@IP_VPS_LAMA bash
+```
+
+Port SSH bukan 22? Pakai `OLD_VPS=root@IP:2222`. Login sebagai user non-root (mis. `ubuntu@IP`) juga bisa asalkan user tersebut punya sudo tanpa password.
+
+**Cara 2, lewat file (mis. sebelum masa trial habis).** Di VPS lama:
+
+```bash
+sudo livepilot export                     # hasil: /root/livepilot-data-TANGGAL.tar
+# instalasi lama tanpa perintah export:
+curl -fsSL https://raw.githubusercontent.com/vaimozz/vaimoz-livepilot/main/scripts/vps-data.sh | sudo bash -s -- export
+```
+
+Simpan file `.tar` itu (mis. `scp root@IP_VPS_LAMA:/root/livepilot-data-*.tar .`), salin ke VPS baru, lalu:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vaimozz/vaimoz-livepilot/main/install.sh | sudo RESTORE_FILE=/root/livepilot-data-TANGGAL.tar bash
+```
+
+> Setelah pindah, alamat (IP/domain) di `.env` otomatis disesuaikan dengan VPS baru. Jika memakai domain, arahkan A record domain ke IP VPS baru **sebelum** menjalankan installer agar SSL bisa dipasang. Jika alamat berubah dan memakai mode YouTube API, daftarkan redirect URI baru yang ditampilkan installer di Google Cloud Console.
+
+### Instalasi Manual
+
+Jika tidak ingin memakai installer di atas, ikuti langkah berikut.
+
 ### Install Dependencies
 
 ```bash

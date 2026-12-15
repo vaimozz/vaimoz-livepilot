@@ -8,7 +8,13 @@
 # Non-interaktif (tanpa pertanyaan):
 #   curl -fsSL <url-install.sh> | sudo DOMAIN=live.contoh.com EMAIL=anda@contoh.com bash
 #
+# Pindah dari VPS lama (data, video, .env, akun YouTube ikut pindah):
+#   curl -fsSL <url-install.sh> | sudo OLD_VPS=root@IP_VPS_LAMA bash
+#   (atau isi IP VPS lama saat ditanya; password SSH VPS lama akan diminta)
+#   Dari file arsip hasil "livepilot export": RESTORE_FILE=/root/livepilot-data-xxx.tar
+#
 # Variabel opsional:
+#   OLD_VPS (user@ip[:port]), RESTORE_FILE -> pulihkan data dari VPS lama
 #   DOMAIN, EMAIL              -> aktifkan HTTPS otomatis (Let's Encrypt)
 #   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET   -> mode YouTube API
 #   TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID     -> notifikasi Telegram
@@ -49,17 +55,28 @@ esac
 
 echo "Vaimoz LivePilot - Installer"
 echo "Kosongkan jawaban (Enter) untuk melewati langkah opsional."
+if [ -z "${RESTORE_FILE:-}" ]; then
+  ask OLD_VPS            "Pindah dari VPS lama? Masukkan IP VPS lama (Enter jika install baru):"
+fi
+RESTORING=0
+if [ -n "${OLD_VPS:-}" ] || [ -n "${RESTORE_FILE:-}" ]; then RESTORING=1; fi
+if [ -n "${RESTORE_FILE:-}" ] && [ ! -f "$RESTORE_FILE" ]; then
+  echo "File RESTORE_FILE=$RESTORE_FILE tidak ditemukan."; exit 1
+fi
 ask DOMAIN               "Domain (mis. live.contoh.com, Enter jika belum punya):"
 if [ -n "${DOMAIN:-}" ]; then
   ask EMAIL              "Email untuk sertifikat SSL (Let's Encrypt):"
 fi
-ask GOOGLE_CLIENT_ID     "Google Client ID (opsional, bisa diisi nanti di .env):"
-if [ -n "${GOOGLE_CLIENT_ID:-}" ]; then
-  ask GOOGLE_CLIENT_SECRET "Google Client Secret:"
-fi
-ask TELEGRAM_BOT_TOKEN   "Telegram Bot Token (opsional):"
-if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
-  ask TELEGRAM_CHAT_ID   "Telegram Chat ID:"
+# Saat pindah VPS, Google/Telegram ikut dari .env lama, jadi tidak perlu ditanya
+if [ "$RESTORING" -eq 0 ]; then
+  ask GOOGLE_CLIENT_ID     "Google Client ID (opsional, bisa diisi nanti di .env):"
+  if [ -n "${GOOGLE_CLIENT_ID:-}" ]; then
+    ask GOOGLE_CLIENT_SECRET "Google Client Secret:"
+  fi
+  ask TELEGRAM_BOT_TOKEN   "Telegram Bot Token (opsional):"
+  if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
+    ask TELEGRAM_CHAT_ID   "Telegram Chat ID:"
+  fi
 fi
 
 # ------------------------------------------------------------ swap (RAM kecil) ----
@@ -76,7 +93,7 @@ log "Memasang paket sistem (nginx, ffmpeg, git, dll)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y curl git ca-certificates gnupg openssl ufw nginx ffmpeg \
-  build-essential python3 sqlite3 certbot python3-certbot-nginx
+  build-essential python3 sqlite3 rsync openssh-client certbot python3-certbot-nginx
 timedatectl set-timezone "$TZ_NAME" 2>/dev/null || warn "Gagal set timezone ke $TZ_NAME"
 
 # -------------------------------------------------------------------- Node.js ----
@@ -103,6 +120,17 @@ else
   sudo -H -u "$APP_USER" git clone --branch "$BRANCH" "$REPO_URL" "$APP_DIR"
 fi
 
+# ------------------------------------------------------- pindah dari VPS lama ----
+if [ "$RESTORING" -eq 1 ]; then
+  if [ -n "${RESTORE_FILE:-}" ]; then
+    log "Memulihkan data dari $RESTORE_FILE"
+    APP_DIR="$APP_DIR" APP_USER="$APP_USER" APP_NAME="$APP_NAME" bash "$APP_DIR/scripts/vps-data.sh" import "$RESTORE_FILE"
+  else
+    log "Menarik data dari VPS lama ($OLD_VPS)"
+    APP_DIR="$APP_DIR" APP_USER="$APP_USER" APP_NAME="$APP_NAME" bash "$APP_DIR/scripts/vps-data.sh" pull "$OLD_VPS"
+  fi
+fi
+
 # ----------------------------------------------------------------------- .env ----
 log "Menyusun file .env"
 ENV_FILE="$APP_DIR/.env"
@@ -126,6 +154,9 @@ if [ ! -f "$ENV_FILE" ]; then
   set_env ADMIN_PASSWORD "$ADMIN_PASS"
 fi
 
+# .env lama tanpa JWT_SECRET (instalasi manual) -> buat baru
+grep -qE '^JWT_SECRET=.+' "$ENV_FILE" || set_env JWT_SECRET "$(openssl rand -hex 32)"
+
 set_env NODE_ENV "production"
 set_env PORT "$PORT"
 set_env APP_BASE_URL "$BASE_URL"
@@ -133,6 +164,9 @@ set_env CLIENT_ORIGIN "$BASE_URL"
 if [ -n "${GOOGLE_CLIENT_ID:-}" ]; then
   set_env GOOGLE_CLIENT_ID "$GOOGLE_CLIENT_ID"
   set_env GOOGLE_CLIENT_SECRET "${GOOGLE_CLIENT_SECRET:-}"
+fi
+# Redirect URI selalu mengikuti alamat VPS ini (penting setelah pindah VPS)
+if grep -qE '^GOOGLE_CLIENT_ID=.+' "$ENV_FILE"; then
   set_env GOOGLE_REDIRECT_URI "${BASE_URL}/api/youtube/callback"
 fi
 if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
@@ -235,7 +269,14 @@ case "${1:-}" in
   status)   run 'pm2 status' ;;
   restart)  run "pm2 restart $APP_NAME" ;;
   password) run 'node scripts/reset-password.js' ;;
-  *) echo "Pemakaian: livepilot {update|backup|logs|status|restart|password}"; exit 1 ;;
+  export|import|pull)
+    [ "$(id -u)" -eq 0 ] || { echo "Jalankan dengan sudo: sudo livepilot $*"; exit 1; }
+    APP_DIR="$APP_DIR" APP_USER="$APP_USER" APP_NAME="$APP_NAME" bash "$APP_DIR/scripts/vps-data.sh" "$@"
+    rc=$?
+    [ "$1" = "export" ] || run "pm2 startOrReload ecosystem.config.cjs --update-env && pm2 save"
+    exit $rc
+    ;;
+  *) echo "Pemakaian: livepilot {update|backup|logs|status|restart|password|export|import FILE|pull IP_VPS_LAMA}"; exit 1 ;;
 esac
 EOS
 chmod +x /usr/local/bin/livepilot
@@ -253,14 +294,17 @@ done
 echo
 echo -e "\033[1;32m================ INSTALASI SELESAI ================\033[0m"
 echo "  URL     : ${BASE_URL}"
-if [ "$FRESH" -eq 1 ]; then
+if [ "$RESTORING" -eq 1 ]; then
+  echo "  Data    : dipindah dari VPS lama (login, campaign, video, akun YouTube sama seperti sebelumnya)"
+elif [ "$FRESH" -eq 1 ]; then
   echo "  Login   : admin"
   echo "  Password: ${ADMIN_PASS}   <-- catat sekarang (juga tersimpan di ${ENV_FILE})"
 else
   echo "  Login   : memakai kredensial lama (lihat ${ENV_FILE}); lupa password: livepilot password"
 fi
 echo
-echo "  Perintah: livepilot update | backup | logs | status | restart | password"
+echo "  Perintah: livepilot update | backup | logs | status | restart | password | export"
+echo "  Pindah VPS: di VPS baru jalankan installer ini lagi, lalu isi IP VPS ini saat ditanya"
 if [ -n "${DOMAIN:-}" ]; then
   echo
   echo "  Redirect URI Google OAuth yang harus didaftarkan:"
