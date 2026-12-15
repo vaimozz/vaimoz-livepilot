@@ -18,8 +18,11 @@ productionRouter.get('/jobs', asyncHandler(async (req, res) => {
 productionRouter.post('/start', asyncHandler(async (req, res) => {
   const { name, backgrounds, audios, shuffleAudio, duration, resolution } = req.body;
   
-  if (!name || !backgrounds || !backgrounds.length) {
+  if (!name || !Array.isArray(backgrounds) || !backgrounds.length) {
     return res.status(400).json({ error: 'Nama dan setidaknya 1 background wajib diisi.' });
+  }
+  if (audios !== undefined && !Array.isArray(audios)) {
+    return res.status(400).json({ error: 'Daftar audio harus berupa array.' });
   }
 
   const jobConfig = JSON.stringify({ backgrounds, audios, shuffleAudio, duration, resolution, name });

@@ -1,10 +1,10 @@
 import cron from 'node-cron';
 import { db, logEvent, readJson, writeJson } from '../db/database.js';
-import { startFfmpegStream } from './ffmpegRunner.js';
+import { startFfmpegStream, cancelAutoStop as cancelStreamAutoStop } from './ffmpegRunner.js';
 import { stopActiveCampaignStream } from './streamManager.js';
+import { pickCampaignVideo } from '../utils/campaignAssets.js';
 
 const jobs = new Map();
-const autoStopTimers = new Map(); // Map<streamId, timeoutId> untuk auto-stop
 
 /**
  * Generate cron expression based on recurring configuration
@@ -163,84 +163,22 @@ function recordExecution(campaignId, status, durationMinutes, errorMessage = nul
 }
 
 /**
- * BUG-M5 FIX: Kalkulasi waktu eksekusi berikutnya berdasarkan cron expression yang sebenarnya,
- * bukan selalu "+24 jam" yang tidak akurat.
- * Menggunakan logika parsing sederhana tanpa dependensi eksternal.
+ * Waktu eksekusi berikutnya dihitung oleh node-cron sendiri sehingga mengikuti
+ * timezone kampanye (bukan timezone server).
  */
-function calculateNextExecution(campaign) {
-  const expression = generateCronExpression(campaign);
-  const tz = campaign.recurring_timezone || 'Asia/Jakarta';
-  const now = new Date();
-
+function calculateNextExecution(campaignId) {
   try {
-    // Parse cron expression: "minute hour dayOfMonth month dayOfWeek"
-    const parts = expression.trim().split(/\s+/);
-    if (parts.length !== 5) {
-      return new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
-    }
-
-    const [minutePart, hourPart, domPart, monthPart, dowPart] = parts;
-
-    // Untuk 'once' dengan tanggal spesifik (format: min hour DOM MONTH *)
-    const isSpecificDate = domPart !== '*' && monthPart !== '*';
-    if (isSpecificDate) {
-      const year = now.getFullYear();
-      const month = parseInt(monthPart, 10);
-      const day = parseInt(domPart, 10);
-      const hour = parseInt(hourPart, 10);
-      const minute = parseInt(minutePart, 10);
-      // Coba tahun ini dulu, jika sudah lewat coba tahun depan
-      let next = new Date(year, month - 1, day, hour, minute, 0, 0);
-      if (next <= now) next = new Date(year + 1, month - 1, day, hour, minute, 0, 0);
-      return next.toISOString();
-    }
-
-    const hour = parseInt(hourPart, 10);
-    const minute = parseInt(minutePart, 10);
-
-    // Untuk daily/weekly: cari tanggal berikutnya yang cocok
-    // BUG-M5 FIX: Kalkulasi berbasis timezone kampanye, bukan timezone server lokal
-    const nowInTz = new Date(new Date().toLocaleString('en-US', { timeZone: tz }));
-    const nextDate = new Date(now); // Tetap gunakan UTC untuk penyimpanan
-    nextDate.setSeconds(0, 0);
-    // Hitung offset antara server lokal dan target timezone
-    const serverOffset = now.getTime() - nowInTz.getTime();
-    // Set jam berdasarkan timezone target
-    const targetTime = new Date(nowInTz);
-    targetTime.setHours(hour, minute, 0, 0);
-    // Konversi kembali ke UTC
-    nextDate.setTime(targetTime.getTime() + serverOffset);
-
-    // Jika waktu hari ini sudah lewat, mulai dari besok
-    if (nextDate <= now) {
-      nextDate.setDate(nextDate.getDate() + 1);
-    }
-
-    // Untuk weekly: cari hari berikutnya yang cocok
-    if (dowPart !== '*') {
-      const targetDays = dowPart.split(',').map(Number);
-      for (let i = 0; i < 8; i++) {
-        const dayOfWeek = nextDate.getDay();
-        if (targetDays.includes(dayOfWeek)) break;
-        nextDate.setDate(nextDate.getDate() + 1);
-      }
-    }
-
-    // Untuk monthly: cari bulan berikutnya jika tanggal sudah lewat
-    if (domPart !== '*' && monthPart === '*') {
-      const targetDay = parseInt(domPart, 10);
-      nextDate.setDate(targetDay);
-      if (nextDate <= now) {
-        nextDate.setMonth(nextDate.getMonth() + 1);
-        nextDate.setDate(targetDay);
-      }
-    }
-
-    return nextDate.toISOString();
-  } catch (e) {
-    // Fallback jika parsing gagal
-    return new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+    const next = jobs.get(Number(campaignId))?.getNextRun?.();
+    return next ? new Date(next).toISOString() : null;
+  } catch {
+    return null;
   }
+}
+
+function updateNextExecution(campaignId) {
+  try {
+    db.prepare('UPDATE campaigns SET next_execution_at = ? WHERE id = ?').run(calculateNextExecution(campaignId), campaignId);
+  } catch { /* abaikan */ }
 }
 
 const executingCampaigns = new Set(); // Lock untuk mencegah eksekusi beruntun pada waktu bersamaan
@@ -248,151 +186,119 @@ const executingCampaigns = new Set(); // Lock untuk mencegah eksekusi beruntun p
 /**
  * Execute campaign with recurring logic
  */
-async function executeCampaign(campaignData) {
-  // Always fetch fresh data from DB to get latest config
-  const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(campaignData.id) || campaignData;
+async function executeCampaign(campaignId) {
+  // Selalu ambil data terbaru dari DB
+  const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(campaignId);
+  if (!campaign) {
+    // Kampanye sudah dihapus → matikan job cron yang tertinggal
+    stopScheduledCampaign(campaignId);
+    return;
+  }
+  // Hanya jalankan jika kampanye memang masih terjadwal (bukan Draft/Paused/Completed)
+  if (!['Scheduled', 'Aktif'].includes(campaign.status) || (campaign.status === 'Aktif' && !campaign.recurring_enabled)) {
+    logEvent('INFO', 'Scheduler', `Kampanye #${campaign.id} berstatus ${campaign.status}, jadwal dilewati dan dihentikan.`);
+    stopScheduledCampaign(campaign.id);
+    return;
+  }
   const config = readJson(campaign.config_json, {});
-  
+
   // BUG-007 FIX: Prevent race condition (multiple cron triggers firing at once)
   if (executingCampaigns.has(campaign.id)) {
     logEvent('WARN', 'Scheduler', `Mencegah eksekusi berulang: Kampanye #${campaign.id} sedang dalam proses eksekusi (dikunci).`);
     return;
   }
   executingCampaigns.add(campaign.id);
-  
+
   try {
-    // Check if should still execute
     if (!shouldExecute(campaign)) {
       logEvent('INFO', 'Scheduler', `Kampanye #${campaign.id} telah melewati end date, menghentikan schedule`);
       stopScheduledCampaign(campaign.id);
-      db.prepare("UPDATE campaigns SET status = 'Completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(campaign.id);
+      db.prepare("UPDATE campaigns SET status = 'Completed', recurring_enabled = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(campaign.id);
       return;
     }
 
     // --- SMART HUMANIZER START DELAY ---
     if (config.recurringHumanize) {
-       const maxMins = config.recurringHumanizeMaxMins || 10;
-       const randomDelayMins = Math.floor(Math.random() * maxMins) + 1;
-       logEvent('INFO', 'Scheduler', `Smart Humanizer: Menunda start kampanye #${campaign.id} selama ${randomDelayMins} menit agar terlihat natural.`);
-       await new Promise(resolve => setTimeout(resolve, randomDelayMins * 60000));
-       
-       // Re-fetch campaign after delay to ensure it wasn't paused/deleted
-       const checkCampaign = db.prepare('SELECT status FROM campaigns WHERE id = ?').get(campaign.id);
-       if (!checkCampaign || checkCampaign.status !== 'Scheduled') {
-          logEvent('INFO', 'Scheduler', `Kampanye #${campaign.id} dibatalkan selama masa tunda Humanizer.`);
-          return;
-       }
+      const maxMins = Math.min(Math.max(Number(config.recurringHumanizeMaxMins) || 10, 1), 120);
+      const randomDelayMins = Math.floor(Math.random() * maxMins) + 1;
+      logEvent('INFO', 'Scheduler', `Smart Humanizer: Menunda start kampanye #${campaign.id} selama ${randomDelayMins} menit agar terlihat natural.`);
+      await new Promise((resolve) => setTimeout(resolve, randomDelayMins * 60000));
+
+      const checkCampaign = db.prepare('SELECT status FROM campaigns WHERE id = ?').get(campaign.id);
+      if (!checkCampaign || !['Scheduled', 'Aktif'].includes(checkCampaign.status) || !jobs.has(campaign.id)) {
+        logEvent('INFO', 'Scheduler', `Kampanye #${campaign.id} dibatalkan selama masa tunda Humanizer.`);
+        return;
+      }
     }
-    // -----------------------------------
 
     logEvent('INFO', 'Scheduler', `Menjalankan kampanye #${campaign.id}: ${campaign.name}`);
 
-
-    // Ensure we don't pile up multiple streams for the same campaign (stop stuck ones)
+    // Pastikan tidak menumpuk beberapa stream untuk kampanye yang sama
     try {
       await stopActiveCampaignStream(campaign.id);
     } catch (e) {
       logEvent('WARN', 'Scheduler', `Gagal menghentikan stream sebelumnya untuk kampanye #${campaign.id}: ${e.message}`);
     }
-    
-    // Get duration for this execution
+
     let durationMinutes = getExecutionDuration(campaign);
-    
+
     // --- SMART HUMANIZER DURATION VARIANCE ---
     if (config.recurringHumanize && durationMinutes > 0) {
-        const maxMins = config.recurringHumanizeMaxMins || 10;
-        const variance = Math.floor(Math.random() * (maxMins * 2 + 1)) - maxMins; // e.g. -10 to +10
-        durationMinutes += variance;
-        if (durationMinutes < 1) durationMinutes = 1;
-        logEvent('INFO', 'Scheduler', `Smart Humanizer: Durasi disesuaikan menjadi ${durationMinutes} menit (variasi: ${variance > 0 ? '+' : ''}${variance} menit).`);
+      const maxMins = Math.min(Math.max(Number(config.recurringHumanizeMaxMins) || 10, 1), 120);
+      const variance = Math.floor(Math.random() * (maxMins * 2 + 1)) - maxMins;
+      durationMinutes = Math.max(1, durationMinutes + variance);
+      logEvent('INFO', 'Scheduler', `Smart Humanizer: Durasi disesuaikan menjadi ${durationMinutes} menit (variasi: ${variance > 0 ? '+' : ''}${variance} menit).`);
     }
-    // -----------------------------------------
-    
+
     const isYouTubeAPI = campaign.mode === 'YouTube API' || config.mode === 'YouTube API';
     let streamResult = null;
-    
+
     if (isYouTubeAPI) {
-      // ── YouTube API mode: call the full start-youtube-live logic ─────────────
       if (!config.youtubeChannelId) {
         const errorMsg = `Kampanye #${campaign.id} belum punya youtubeChannelId di config.`;
         logEvent('WARN', 'Scheduler', errorMsg);
         recordExecution(campaign.id, 'failed', 0, errorMsg);
         return;
       }
-      
-      // Import startYoutubeLive dynamically to avoid circular deps
       const { startYoutubeLiveCampaign } = await import('./youtubeLiveService.js');
       streamResult = await startYoutubeLiveCampaign(campaign.id, { durationMinutes });
-      
       recordExecution(campaign.id, 'success', durationMinutes, null, streamResult?.streamId);
       logEvent('INFO', 'Scheduler', `Kampanye YouTube #${campaign.id} berhasil dimulai oleh scheduler.`);
     } else {
-      // ── Manual RTMP mode ──────────────────────────────────────────────────────
-      if (!config.rtmpUrl || !config.inputPath) {
-        const errorMsg = `Kampanye #${campaign.id} belum punya inputPath atau RTMP URL.`;
+      // ── Manual RTMP mode: video dipilih dari videoAssetIds (atau inputPath lama) ──
+      if (!config.rtmpUrl) {
+        const errorMsg = `Kampanye #${campaign.id} belum punya RTMP URL.`;
         logEvent('WARN', 'Scheduler', errorMsg);
         recordExecution(campaign.id, 'failed', 0, errorMsg);
         return;
       }
-      
-      streamResult = await startFfmpegStream({
+      const video = pickCampaignVideo(config);
+      streamResult = startFfmpegStream({
         campaignId: campaign.id,
-        platform: campaign.mode,
-        inputPath: config.inputPath,
+        platform: config.platform || campaign.mode,
+        inputPath: video.path,
         rtmpUrl: config.rtmpUrl,
         streamKey: config.streamKey,
         encoder: config.encoder,
-        durationMinutes: durationMinutes
+        durationMinutes,
       });
-      
+      db.prepare("UPDATE campaigns SET status = 'Aktif', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(campaign.id);
+      try {
+        db.prepare('UPDATE streams SET chosen_video_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(video.id ?? null, streamResult.streamId);
+      } catch { /* abaikan */ }
       recordExecution(campaign.id, 'success', durationMinutes, null, streamResult?.streamId);
       logEvent('INFO', 'Scheduler', `Kampanye RTMP #${campaign.id} berhasil dimulai. Durasi: ${durationMinutes} menit.`);
     }
-    
-    // Update next execution time
-    const nextExecution = calculateNextExecution(campaign);
-    db.prepare('UPDATE campaigns SET next_execution_at = ? WHERE id = ?').run(nextExecution, campaign.id);
-    
+
+    // Auto-stop sesuai durasi ditangani oleh ffmpegRunner (durationMinutes di atas).
+
     if (campaign.recurring_type === 'once') {
       logEvent('INFO', 'Scheduler', `Kampanye #${campaign.id} bertipe sekali jalan. Menghentikan schedule setelah eksekusi ini.`);
       stopScheduledCampaign(campaign.id);
-      db.prepare("UPDATE campaigns SET status = 'Completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(campaign.id);
+      db.prepare("UPDATE campaigns SET status = 'Completed', recurring_enabled = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(campaign.id);
+    } else {
+      updateNextExecution(campaign.id);
     }
-    
-    // Schedule auto stop
-    if (durationMinutes > 0 && streamResult?.streamId) {
-      const ms = durationMinutes * 60 * 1000;
-      const streamId = streamResult.streamId;
-      
-      const scheduleStopCheck = () => {
-        try {
-          const stream = db.prepare('SELECT smart_stop_delayed_until, status FROM streams WHERE id = ?').get(streamId);
-          if (!stream || stream.status === 'Stopped' || stream.status === 'Error' || stream.status === 'Stopping') return;
-
-          if (stream.smart_stop_delayed_until) {
-            const stopTime = new Date(stream.smart_stop_delayed_until).getTime();
-            const now = Date.now();
-            if (now < stopTime) {
-              const remainingMs = stopTime - now;
-              setTimeout(scheduleStopCheck, remainingMs);
-              logEvent('INFO', 'Scheduler', `Auto-stop ditunda untuk stream #${streamId} (Smart Stop). Cek lagi dalam ${Math.round(remainingMs/60000)} menit.`);
-              return;
-            }
-          }
-          
-          logEvent('INFO', 'Scheduler', `Durasi kampanye #${campaign.id} (${durationMinutes} menit) telah habis. Menghentikan stream secara otomatis.`);
-          autoStopTimers.delete(streamId);
-          stopActiveCampaignStream(campaign.id).catch(e => logEvent('ERROR', 'Scheduler', `Gagal menghentikan stream kampanye #${campaign.id}: ${e.message}`));
-        } catch (e) {
-          logEvent('ERROR', 'Scheduler', `Gagal mengecek jadwal auto-stop stream #${streamId}: ${e.message}`);
-        }
-      };
-
-      const timerId = setTimeout(scheduleStopCheck, ms);
-      autoStopTimers.set(streamId, timerId);
-      logEvent('INFO', 'Scheduler', `Auto-stop dijadwalkan dalam ${durationMinutes} menit untuk kampanye #${campaign.id}`);
-    }
-    
   } catch (error) {
     logEvent('ERROR', 'Scheduler', `Gagal menjalankan kampanye #${campaign.id}: ${error.message}`);
     recordExecution(campaign.id, 'failed', 0, error.message);
@@ -406,7 +312,10 @@ export function scheduleCampaign(campaign) {
   
   // Stop existing job if any
   if (jobs.has(campaign.id)) {
-    jobs.get(campaign.id).stop();
+    const old = jobs.get(campaign.id);
+    old.stop();
+    old.destroy?.();
+    jobs.delete(campaign.id);
   }
   
   // Validate cron expression
@@ -416,14 +325,25 @@ export function scheduleCampaign(campaign) {
   }
   
   // Create new cron job
+  const campaignId = campaign.id;
   const job = cron.schedule(expression, () => {
-    executeCampaign(campaign);
-  }, { 
-    scheduled: true,
+    executeCampaign(campaignId).catch((e) => logEvent('ERROR', 'Scheduler', `Eksekusi kampanye #${campaignId} gagal: ${e.message}`));
+  }, {
     timezone: campaign.recurring_timezone || 'Asia/Jakarta'
   });
-  
+
   jobs.set(campaign.id, job);
+
+  // Jadwal "sekali jalan" yang tanggalnya sudah lewat akan baru terpicu tahun depan → tolak.
+  if (campaign.recurring_type === 'once' || !campaign.recurring_enabled) {
+    const next = job.getNextRun?.();
+    if (next && new Date(next).getTime() - Date.now() > 300 * 24 * 60 * 60 * 1000) {
+      stopScheduledCampaign(campaign.id);
+      logEvent('WARN', 'Scheduler', `Jadwal kampanye #${campaign.id} (${expression}) sudah lewat, tidak dijadwalkan.`);
+      return { id: campaign.id, expression, error: 'Tanggal/jam jadwal sekali jalan sudah lewat.' };
+    }
+  }
+  updateNextExecution(campaign.id);
   
   logEvent('INFO', 'Scheduler', `Kampanye #${campaign.id} dijadwalkan dengan cron: ${expression}`);
   
@@ -492,6 +412,7 @@ export function stopScheduledCampaign(id) {
   const job = jobs.get(Number(id));
   if (!job) return false;
   job.stop();
+  job.destroy?.();
   jobs.delete(Number(id));
   logEvent('INFO', 'Scheduler', `Kampanye #${id} dihentikan dari schedule`);
   return true;
@@ -557,15 +478,8 @@ export function resumeScheduledCampaign(id) {
 }
 
 /**
- * Batalkan auto-stop timer untuk stream tertentu (misalnya jika stream dihentikan manual)
+ * Batalkan auto-stop timer untuk stream tertentu (timer kini dikelola ffmpegRunner).
  */
 export function cancelAutoStop(streamId) {
-  const timerId = autoStopTimers.get(Number(streamId));
-  if (timerId) {
-    clearTimeout(timerId);
-    autoStopTimers.delete(Number(streamId));
-    logEvent('INFO', 'Scheduler', `Auto-stop timer untuk stream #${streamId} dibatalkan.`);
-    return true;
-  }
-  return false;
+  return cancelStreamAutoStop(streamId);
 }

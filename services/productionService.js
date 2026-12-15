@@ -18,8 +18,8 @@ export function startProductionJob(jobId) {
     if (!backgrounds.length) throw new Error('Minimal 1 background (Video/Gambar) harus dipilih.');
     
     // Get assets
-    const bgAssets = backgrounds.map(id => db.prepare('SELECT * FROM assets WHERE id = ?').get(id)).filter(Boolean);
-    const audioAssets = audios.map(id => db.prepare('SELECT * FROM assets WHERE id = ?').get(id)).filter(Boolean);
+    const bgAssets = backgrounds.map(id => db.prepare('SELECT * FROM assets WHERE id = ?').get(Number(id))).filter((a) => a?.path);
+    const audioAssets = (Array.isArray(audios) ? audios : []).map(id => db.prepare('SELECT * FROM assets WHERE id = ?').get(Number(id))).filter((a) => a?.path);
 
     if (!bgAssets.length) throw new Error('Background terpilih tidak ditemukan di database.');
 
@@ -33,7 +33,7 @@ export function startProductionJob(jobId) {
     let videoListContent = '';
     for (const bg of bgAssets) {
         // Konversi backslash Windows ke forward slash agar FFmpeg concat demuxer bisa membaca path
-        const safePath = bg.path.replace(/\\/g, '/').replace(/'/g, "'\\''");
+        const safePath = bg.path.replace(/\\/g, '/').replace(/'/g, "'\\''").replace(/[\r\n]/g, '');
         videoListContent += `file '${safePath}'\n`;
     }
     fs.writeFileSync(videoListPath, videoListContent);
@@ -70,7 +70,8 @@ export function startProductionJob(jobId) {
     }
 
     // Duration limit
-    const totalSeconds = duration * 60;
+    const durationMinutes = Math.min(Math.max(Number(duration) || 60, 1), 24 * 60);
+    const totalSeconds = durationMinutes * 60;
     args.push('-t', totalSeconds.toString());
 
     // Mapping
@@ -107,7 +108,19 @@ export function startProductionJob(jobId) {
     logEvent('INFO', 'Production', `Memulai FFmpeg untuk job #${jobId}: ffmpeg ${args.join(' ')}`);
 
     const ffmpegProcess = spawn(config.ffmpegPath, args);
+    let ended = false;
 
+    // Tanpa listener 'error', ffmpeg yang tidak ditemukan membuat seluruh server crash
+    ffmpegProcess.on('error', (err) => {
+        if (ended) return;
+        ended = true;
+        fs.rmSync(tempDir, { recursive: true, force: true });
+        db.prepare('UPDATE production_jobs SET status = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+          .run('Gagal', `FFmpeg tidak bisa dijalankan: ${err.code || err.message}`, jobId);
+        logEvent('ERROR', 'Production', `Job #${jobId} gagal: ${err.message}`);
+    });
+
+    let lastProgress = -1;
     ffmpegProcess.stderr.on('data', (data) => {
         const output = data.toString();
         // Parse time=00:00:00.00
@@ -121,8 +134,11 @@ export function startProductionJob(jobId) {
             let progress = Math.round((currentSeconds / totalSeconds) * 100);
             if (progress > 100) progress = 100;
             
-            // Limit DB updates to avoid locking
-            db.prepare('UPDATE production_jobs SET progress = ? WHERE id = ?').run(progress, jobId);
+            // Limit DB updates to avoid locking: hanya saat persentase berubah
+            if (progress !== lastProgress) {
+              lastProgress = progress;
+              db.prepare('UPDATE production_jobs SET progress = ? WHERE id = ?').run(progress, jobId);
+            }
         }
     });
 
@@ -145,6 +161,7 @@ export function startProductionJob(jobId) {
             db.prepare('UPDATE production_jobs SET status = ?, error_message = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
               .run('Gagal', `FFmpeg exit code ${code}`, jobId);
             logEvent('ERROR', 'Production', `Job #${jobId} gagal dengan kode ${code}`);
+            try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch { /* abaikan */ }
         }
     });
 

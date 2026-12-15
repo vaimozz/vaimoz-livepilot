@@ -24,23 +24,32 @@ setInterval(() => {
 async function runGdriveDownload(jobId, fileId, urlOrId) {
   const job = downloadJobs.get(jobId);
   if (!job) return;
+  let finalPath = null;
   try {
     job.status = 'connecting';
     const response = await fetchGoogleDrivePublicFile(fileId);
     const contentLength = parseInt(response.headers.get('content-length') || '0', 10);
     const mimeType = response.headers.get('content-type') || 'application/octet-stream';
     const fallbackName = `gdrive-${fileId}.mp4`;
-    const filename = getFilenameFromDisposition(response.headers.get('content-disposition'), fallbackName) || fallbackName;
+    let filename = getFilenameFromDisposition(response.headers.get('content-disposition'), fallbackName) || fallbackName;
+    // Nama file berasal dari server luar: ekstensinya wajib termasuk tipe media yang diizinkan
+    if (!ALLOWED_EXTENSIONS.has(path.extname(filename).toLowerCase())) {
+      throw new Error(`Ekstensi file "${path.extname(filename) || '(tidak ada)'}" dari Google Drive tidak diizinkan. Hanya video, audio, dan gambar.`);
+    }
+    if (contentLength > MAX_UPLOAD_BYTES) {
+      throw new Error('File Google Drive melebihi batas ukuran 5 GB.');
+    }
     job.filename = filename;
     job.total = contentLength;
     job.status = 'downloading';
     fs.mkdirSync(config.uploadDir, { recursive: true });
-    const finalPath = getAvailablePath(config.uploadDir, filename);
+    finalPath = getAvailablePath(config.uploadDir, filename);
     let downloaded = 0;
     const counter = new Transform({
       transform(chunk, _enc, cb) {
         downloaded += chunk.length;
         job.progress = downloaded;
+        if (downloaded > MAX_UPLOAD_BYTES) return cb(new Error('File Google Drive melebihi batas ukuran 5 GB.'));
         cb(null, chunk);
       },
     });
@@ -68,6 +77,10 @@ async function runGdriveDownload(jobId, fileId, urlOrId) {
     job.asset = asset;
     logEvent('INFO', 'Aset', `${filename} berhasil diunduh dari Google Drive.`);
   } catch (err) {
+    // Hapus file parsial agar tidak menumpuk di disk
+    if (finalPath && fs.existsSync(finalPath)) {
+      try { fs.unlinkSync(finalPath); } catch { /* abaikan */ }
+    }
     const j = downloadJobs.get(jobId);
     if (j) { j.status = 'error'; j.error = err.message || 'Gagal mengunduh.'; }
   }
@@ -93,7 +106,7 @@ const upload = multer({
   fileFilter(req, file, cb) {
     const ext = path.extname(file.originalname || '').toLowerCase();
     if (!ext || !ALLOWED_EXTENSIONS.has(ext)) {
-      return cb(new Error(`Ekstensi file "${ext || '(tidak ada)'}" tidak diizinkan. Hanya video, audio, dan gambar yang diperbolehkan.`));
+      return cb(Object.assign(new Error(`Ekstensi file "${ext || '(tidak ada)'}" tidak diizinkan. Hanya video, audio, dan gambar yang diperbolehkan.`), { isUploadRejection: true, status: 400 }));
     }
     cb(null, true);
   },
@@ -320,11 +333,14 @@ assetsRouter.patch('/:id', asyncHandler(async (req, res) => {
   let renamedOnDisk = false;
 
   try {
-    if (row.path && row.path.startsWith(config.uploadDir) && fs.existsSync(row.path)) {
+    if (row.path && path.resolve(row.path).startsWith(path.resolve(config.uploadDir) + path.sep) && fs.existsSync(row.path)) {
       const directory = path.dirname(row.path);
       const currentExt = path.extname(row.path);
-      const requestedExt = path.extname(name);
-      const safeFileName = requestedExt ? name : `${name}${currentExt}`;
+      const requestedExt = path.extname(name).toLowerCase();
+      // Ekstensi file di disk tidak boleh diganti ke tipe non-media (misalnya .html → XSS)
+      const safeFileName = requestedExt && ALLOWED_EXTENSIONS.has(requestedExt) && requestedExt === currentExt.toLowerCase()
+        ? name
+        : `${requestedExt ? name.slice(0, -requestedExt.length) || name : name}${currentExt}`;
       nextPath = getAvailablePath(directory, safeFileName);
       if (nextPath !== row.path) {
         fs.renameSync(row.path, nextPath);
@@ -353,10 +369,25 @@ assetsRouter.delete('/:id', asyncHandler(async (req, res) => {
   const row = db.prepare('SELECT * FROM assets WHERE id = ?').get(id);
   if (!row) return res.status(404).json({ error: 'Aset tidak ditemukan.' });
 
+  // Cegah menghapus aset yang masih dipakai kampanye (kecuali ?force=1)
+  if (req.query.force !== '1') {
+    const usedBy = db.prepare('SELECT id, name, config_json FROM campaigns').all().filter((c) => {
+      const cfg = readJson(c.config_json, {});
+      const ids = [...(cfg.videoAssetIds || []), ...(cfg.thumbnailAssetIds || [])].map(Number);
+      return ids.includes(id);
+    });
+    if (usedBy.length > 0) {
+      return res.status(409).json({
+        error: `Aset masih dipakai oleh kampanye: ${usedBy.map((c) => c.name).join(', ')}. Hapus aset dari kampanye tersebut terlebih dahulu.`,
+        campaigns: usedBy.map((c) => ({ id: c.id, name: c.name })),
+      });
+    }
+  }
+
   // Delete from DB first, then from disk
   db.prepare('DELETE FROM assets WHERE id = ?').run(id);
 
-  if (row.path && row.path.startsWith(config.uploadDir) && fs.existsSync(row.path)) {
+  if (row.path && path.resolve(row.path).startsWith(path.resolve(config.uploadDir) + path.sep) && fs.existsSync(row.path)) {
     try {
       fs.unlinkSync(row.path);
     } catch (e) {

@@ -1,51 +1,45 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { config } from '../utils/config.js';
 import { db, logEvent } from '../db/database.js';
-import os from 'node:os';
+import { notifyStreamStarted, notifyStreamStopped, notifyStreamError, notifyStreamReconnecting } from './telegramService.js';
+import { createNotification } from './notificationService.js';
+import { triggerWebhooks } from './webhookService.js';
+import { stopChatbot } from './youtubeChatService.js';
+import { stopStreamMonitoring } from './youtubeAnalyticsService.js';
+import { cleanupFailedStream } from './youtubeLiveService.js';
 
-const runningProcesses = new Map();
+/** Status stream yang dianggap masih "hidup" (termasuk yang sedang menunggu reconnect). */
+export const ACTIVE_STREAM_STATUSES = ['Starting', 'Online', 'Reconnecting'];
+export const ACTIVE_STATUS_SQL = ACTIVE_STREAM_STATUSES.map((s) => `'${s}'`).join(',');
+
+const MAX_RETRIES = 3;
+const RECONNECT_DELAY_SECONDS = 10;
+// Proses yang sudah berjalan lebih lama dari ini dianggap stabil → hitungan reconnect di-reset.
+const STABLE_RUN_MS = 60 * 1000;
+const KILL_GRACE_MS = 10 * 1000;
+// setTimeout memakai integer 32-bit; delay lebih besar dari ini langsung terpicu.
+const MAX_TIMEOUT_MS = 2_147_000_000;
+
+const runningProcesses = new Map(); // streamId -> { process, startedAt, args, campaignName }
+const reconnectTimers = new Map(); // streamId -> timeoutId
+const autoStopTimers = new Map(); // streamId -> timeoutId
+const killTimers = new Map(); // streamId -> timeoutId
 
 // ── Fitur 1: Stream Health Metrics ───────────────────────────────────────────
-// Map<streamId, { fps, bitrate, frame, speed, dropFrames, dupFrames, updatedAt }>
 const streamHealth = new Map();
 
-// ── OPT-2: Cache prepared statements agar tidak di-parse ulang setiap event ──
-let _stmtUpdateStreamOnline;
-let _stmtUpdateStreamStatus;
-let _stmtGetStreamStatus;
-let _stmtGetStreamRow;
-let _stmtInsertStream;
-
-function getStmt(key, sql) {
-  // Lazy-init: inisialisasi hanya saat pertama kali dibutuhkan
-  const stmts = { _stmtUpdateStreamOnline, _stmtUpdateStreamStatus, _stmtGetStreamStatus, _stmtGetStreamRow, _stmtInsertStream };
-  if (!stmts[key]) {
-    switch (key) {
-      case '_stmtUpdateStreamOnline': _stmtUpdateStreamOnline = db.prepare('UPDATE streams SET status = ?, pid = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'); return _stmtUpdateStreamOnline;
-      case '_stmtUpdateStreamStatus': _stmtUpdateStreamStatus = db.prepare('UPDATE streams SET status = ?, stopped_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'); return _stmtUpdateStreamStatus;
-      case '_stmtGetStreamStatus': _stmtGetStreamStatus = db.prepare('SELECT status FROM streams WHERE id = ?'); return _stmtGetStreamStatus;
-      case '_stmtGetStreamRow': _stmtGetStreamRow = db.prepare('SELECT campaign_id, youtube_broadcast_id, youtube_stream_id FROM streams WHERE id = ?'); return _stmtGetStreamRow;
-    }
-  }
-  return stmts[key];
-}
-
-/**
- * Parse baris progress FFmpeg stderr, misalnya:
- * frame=  120 fps= 30 q=28.0 size=    2048kB time=00:00:04.00 bitrate=4194.3kbits/s speed=1.00x drop_frames=0 dup_frames=0
- */
 function parseHealthFromStderr(line) {
-  const frame       = parseInt(line.match(/frame=\s*(\d+)/)?.[1] ?? '-1');
-  const fps         = parseFloat(line.match(/fps=\s*([\d.]+)/)?.[1] ?? '-1');
-  const bitrateStr  = line.match(/bitrate=\s*([\d.]+)kbits\/s/)?.[1];
-  const bitrate     = bitrateStr ? parseFloat(bitrateStr) : -1;
-  const speed       = line.match(/speed=\s*([\d.]+x)/)?.[1] ?? '';
-  const dropFrames  = parseInt(line.match(/drop_frames=\s*(\d+)/)?.[1] ?? '0');
-  const dupFrames   = parseInt(line.match(/dup_frames=\s*(\d+)/)?.[1] ?? '0');
-
-  // Hanya kembalikan jika kita berhasil parse frame (minimal ada 'frame=')
+  const frame = parseInt(line.match(/frame=\s*(\d+)/)?.[1] ?? '-1', 10);
+  const fps = parseFloat(line.match(/fps=\s*([\d.]+)/)?.[1] ?? '-1');
+  const bitrateStr = line.match(/bitrate=\s*([\d.]+)kbits\/s/)?.[1];
+  const bitrate = bitrateStr ? parseFloat(bitrateStr) : -1;
+  const speed = line.match(/speed=\s*([\d.]+x)/)?.[1] ?? '';
+  const dropFrames = parseInt(line.match(/drop_frames=\s*(\d+)/)?.[1] ?? '0', 10);
+  const dupFrames = parseInt(line.match(/dup_frames=\s*(\d+)/)?.[1] ?? '0', 10);
   if (frame < 0 && fps < 0) return null;
-
   return { frame: frame >= 0 ? frame : 0, fps: fps >= 0 ? fps : 0, bitrate: bitrate >= 0 ? bitrate : 0, speed, dropFrames, dupFrames };
 }
 
@@ -54,254 +48,360 @@ export function getStreamHealth(streamId) {
 }
 
 export function getAllStreamHealth() {
-  const result = {};
-  for (const [id, metrics] of streamHealth.entries()) {
-    result[id] = metrics;
+  return Object.fromEntries(streamHealth.entries());
+}
+
+// ── Validasi input/output ────────────────────────────────────────────────────
+
+/**
+ * Output hanya boleh ke server streaming (rtmp/rtmps/srt). Mencegah ffmpeg menulis
+ * file lokal di server dan mencegah injeksi output tambahan pada muxer tee ("|").
+ */
+export function validateOutputUrl(url) {
+  const value = String(url || '').trim();
+  if (!value) throw Object.assign(new Error('RTMP URL wajib diisi.'), { status: 400 });
+  if (!/^(rtmps?|srt):\/\//i.test(value)) {
+    throw Object.assign(new Error('URL tujuan harus diawali rtmp://, rtmps:// atau srt://.'), { status: 400 });
   }
-  return result;
+  if (/[|\s\[\]]/.test(value)) {
+    throw Object.assign(new Error('URL tujuan atau stream key mengandung karakter yang tidak diizinkan.'), { status: 400 });
+  }
+  return value;
+}
+
+/** Input hanya boleh file yang ada di dalam folder upload. */
+export function resolveInputPath(inputPath) {
+  if (!inputPath) throw Object.assign(new Error('Path video input wajib diisi.'), { status: 400 });
+  const resolved = path.resolve(String(inputPath));
+  const root = path.resolve(config.uploadDir) + path.sep;
+  if (!resolved.startsWith(root)) {
+    throw Object.assign(new Error('File video harus berasal dari Pustaka Aset (folder upload).'), { status: 400 });
+  }
+  if (!fs.existsSync(resolved)) {
+    throw Object.assign(new Error(`File video tidak ditemukan di disk: ${path.basename(resolved)}`), { status: 400 });
+  }
+  return resolved;
 }
 
 function buildOutputUrl({ rtmpUrl, streamKey }) {
   const base = String(rtmpUrl || '').trim();
   const key = String(streamKey || '').trim();
-  if (!base) throw new Error('RTMP URL wajib diisi.');
-  if (!key) return base;
-  return base.endsWith('/') ? `${base}${key}` : `${base}/${key}`;
+  if (!base) throw Object.assign(new Error('RTMP URL wajib diisi.'), { status: 400 });
+  const full = !key ? base : (base.endsWith('/') ? `${base}${key}` : `${base}/${key}`);
+  return validateOutputUrl(full);
 }
 
-function buildFfmpegArgs({ inputPath, outputUrl, encoder = {} }) {
-  if (!inputPath) throw new Error('Path video input wajib diisi.');
-  const mode = encoder.mode || 'Stream Copy (CPU ringan)';
-  const args = ['-re', '-stream_loop', '-1', '-i', inputPath];
+function maskOutputUrl(url, key) {
+  if (key) return url.split(key).join('***');
+  return url.replace(/\/[^/]+$/, '/***');
+}
 
-  if (mode === 'Stream Copy (CPU ringan)') {
-    args.push('-c', 'copy');
-  } else {
-    const presetByResolution = {
-      '720p HD': { scale: '1280:720', bitrate: '3000k', maxrate: '3500k', bufsize: '6000k' },
-      '1080p Full HD': { scale: '1920:1080', bitrate: '4500k', maxrate: '5000k', bufsize: '9000k' },
-      '1440p 2K': { scale: '2560:1440', bitrate: '9000k', maxrate: '10000k', bufsize: '18000k' },
-      '2160p 4K': { scale: '3840:2160', bitrate: '18000k', maxrate: '20000k', bufsize: '36000k' },
-    };
-    const selected = presetByResolution[encoder.resolution] || presetByResolution['1080p Full HD'];
-    const fps = String(encoder.fps || '30 FPS').replace(/[^0-9]/g, '') || '30';
-    args.push(
-      '-vf', `scale=${selected.scale}`,
-      '-r', fps,
-      '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-b:v', selected.bitrate,
-      '-maxrate', selected.maxrate,
-      '-bufsize', selected.bufsize,
-      '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac',
-      '-b:a', '128k',
-      '-ar', '44100'
-    );
+function redact(text, secrets) {
+  let out = String(text);
+  for (const s of secrets) {
+    if (s && s.length >= 4) out = out.split(s).join('***');
   }
-
-  args.push('-f', 'flv', outputUrl);
-  return args;
+  return out;
 }
 
-import { notifyStreamStarted, notifyStreamStopped, notifyStreamError, notifyStreamReconnecting } from './telegramService.js';
-import { createNotification } from './notificationService.js';
-import { triggerWebhooks } from './webhookService.js';
-import { stopChatbot } from './youtubeChatService.js';
-import { stopStreamMonitoring } from './youtubeAnalyticsService.js';
-import { cleanupFailedStream } from './youtubeLiveService.js';
+function encoderArgs(encoder = {}) {
+  const mode = encoder?.mode || 'Stream Copy (CPU ringan)';
+  if (mode === 'Stream Copy (CPU ringan)') return ['-c', 'copy'];
+  const presetByResolution = {
+    '720p HD': { scale: '1280:720', bitrate: '3000k', maxrate: '3500k', bufsize: '6000k' },
+    '1080p Full HD': { scale: '1920:1080', bitrate: '4500k', maxrate: '5000k', bufsize: '9000k' },
+    '1440p 2K': { scale: '2560:1440', bitrate: '9000k', maxrate: '10000k', bufsize: '18000k' },
+    '2160p 4K': { scale: '3840:2160', bitrate: '18000k', maxrate: '20000k', bufsize: '36000k' },
+  };
+  const selected = presetByResolution[encoder.resolution] || presetByResolution['1080p Full HD'];
+  const fps = String(encoder.fps || '30 FPS').replace(/[^0-9]/g, '') || '30';
+  return [
+    '-vf', `scale=${selected.scale}`,
+    '-r', fps,
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-b:v', selected.bitrate,
+    '-maxrate', selected.maxrate,
+    '-bufsize', selected.bufsize,
+    '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-ar', '44100',
+  ];
+}
 
 export function listRunningStreams() {
   return [...runningProcesses.entries()].map(([streamId, item]) => ({ streamId, pid: item.process.pid, startedAt: item.startedAt }));
 }
 
-export function startFfmpegStream({ campaignId = null, platform = 'Manual RTMP', inputPath, rtmpUrl, streamKey, encoder, durationMinutes }) {
-  const outputUrl = buildOutputUrl({ rtmpUrl, streamKey });
-  const args = buildFfmpegArgs({ inputPath, outputUrl, encoder });
-  const startedAt = new Date().toISOString();
-  const plannedStopTime = durationMinutes ? new Date(Date.now() + durationMinutes * 60000).toISOString() : null;
+function getStreamStatus(streamId) {
+  return db.prepare('SELECT status FROM streams WHERE id = ?').get(streamId)?.status ?? null;
+}
 
-  let campaignName = `Campaign #${campaignId || 'Unknown'}`;
-  if (campaignId) {
-    const campRow = db.prepare('SELECT name FROM campaigns WHERE id = ?').get(campaignId);
-    if (campRow) campaignName = campRow.name;
+function setStreamStatus(streamId, status, stopped = false) {
+  if (stopped) {
+    db.prepare('UPDATE streams SET status = ?, stopped_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(status, new Date().toISOString(), streamId);
+  } else {
+    db.prepare('UPDATE streams SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(status, streamId);
   }
+}
 
-  const insert = db.prepare(`
-    INSERT INTO streams (campaign_id, platform, status, rtmp_url, started_at, smart_stop_delayed_until)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(campaignId, platform, 'Starting', outputUrl.replace(streamKey || '', '***'), startedAt, plannedStopTime);
+/**
+ * Waktu stop efektif = maksimum dari rencana durasi dan perpanjangan Smart Stop.
+ * null berarti stream non-stop (tanpa durasi).
+ */
+export function getEffectiveStopTime(streamId) {
+  const row = db.prepare('SELECT planned_stop_at, smart_stop_delayed_until FROM streams WHERE id = ?').get(streamId);
+  if (!row?.planned_stop_at) return null;
+  const planned = new Date(row.planned_stop_at).getTime();
+  const smart = row.smart_stop_delayed_until ? new Date(row.smart_stop_delayed_until).getTime() : 0;
+  return Math.max(planned, Number.isFinite(smart) ? smart : 0);
+}
 
-  const streamId = Number(insert.lastInsertRowid);
-  
-  let attempt = 1;
-  const maxRetries = 3;
-  const delaySeconds = 10;
+/** Kembalikan status kampanye dari 'Aktif' bila sudah tidak ada stream aktif. */
+export function resetCampaignStatusIfIdle(campaignId) {
+  if (!campaignId) return;
+  const active = db.prepare(`SELECT COUNT(*) AS n FROM streams WHERE campaign_id = ? AND status IN (${ACTIVE_STATUS_SQL})`).get(campaignId).n;
+  if (active > 0) return;
+  const campaign = db.prepare('SELECT status, recurring_enabled, recurring_type FROM campaigns WHERE id = ?').get(campaignId);
+  if (!campaign || campaign.status !== 'Aktif') return;
+  const next = (campaign.recurring_enabled && campaign.recurring_type !== 'once') ? 'Scheduled' : 'Draft';
+  db.prepare('UPDATE campaigns SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(next, campaignId);
+}
 
-  function spawnProcess() {
-    const child = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    runningProcesses.set(streamId, { process: child, startedAt, args, campaignName });
-    db.prepare('UPDATE streams SET status = ?, pid = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Online', child.pid, streamId);
-    logEvent('FFMPEG', 'FFmpeg Server', `Stream #${streamId} dimulai dengan PID ${child.pid} (Attempt ${attempt})`);
+// ── Auto-stop (durasi) ───────────────────────────────────────────────────────
 
-    if (attempt === 1) {
-      const freeMem = (os.freemem() / 1024 / 1024 / 1024).toFixed(2);
-      const totalMem = (os.totalmem() / 1024 / 1024 / 1024).toFixed(2);
-      const isStreamCopy = (!encoder || !encoder.mode || encoder.mode === 'Stream Copy (CPU ringan)');
+export function cancelAutoStop(streamId) {
+  const id = Number(streamId);
+  const timerId = autoStopTimers.get(id);
+  if (!timerId) return false;
+  clearTimeout(timerId);
+  autoStopTimers.delete(id);
+  return true;
+}
 
-      notifyStreamStarted({
-        campaignName,
-        platform,
-        chosenVideo: inputPath.split(/[\/\\]/).pop(),
-        pid: child.pid,
-        streamId: streamId,
-        resolution: isStreamCopy ? 'Original (Copy)' : (encoder?.resolution || '1080p Full HD'),
-        targetDuration: durationMinutes ? `${durationMinutes} Menit` : 'Non-stop (Loop)',
-        serverMem: `${freeMem}GB / ${totalMem}GB`
-      }).catch(e => logEvent('ERROR', 'Telegram', e.message));
-
-      // Fitur 5: Notifikasi in-app
-      createNotification('stream_start', 'Stream Dimulai', `Campaign "${campaignName}" mulai live di ${platform}.`, { streamId, campaignName, platform });
-      // Fitur 7: Webhook outbound
-      triggerWebhooks('stream.start', { streamId, campaignName, platform });
-    }
-
-    child.stdout.on('data', (buffer) => {
-      const line = buffer.toString().trim();
-      // Ignore routine progress lines to prevent database bloat
-      if (line && !line.startsWith('frame=') && !line.includes('bitrate=')) {
-        logEvent('FFMPEG', 'FFmpeg Server', line.slice(0, 500));
-      }
-    });
-    child.stderr.on('data', (buffer) => {
-      const line = buffer.toString().trim();
-      // Fitur 1: Parse health metrics dari progress line FFmpeg
-      if (line.startsWith('frame=') || (line.includes('frame=') && line.includes('fps='))) {
-        const parsed = parseHealthFromStderr(line);
-        if (parsed) {
-          streamHealth.set(streamId, { ...parsed, updatedAt: new Date().toISOString() });
-        }
-        return; // Jangan log progress lines ke database
-      }
-      // FFmpeg sends progress to stderr by default. Filter it out.
-      if (line && !line.includes('bitrate=')) {
-        logEvent('FFMPEG', 'FFmpeg Server', line.slice(0, 500));
-      }
-    });
-    
-    child.on('exit', async (code, signal) => {
-      const dbRow = db.prepare('SELECT status FROM streams WHERE id = ?').get(streamId);
-      const isManualStop = dbRow && dbRow.status === 'Stopping';
-
-      runningProcesses.delete(streamId);
-      // Fitur 1: Hapus health data saat stream berhenti
-      streamHealth.delete(streamId);
-      const isError = !isManualStop && code !== 0 && signal !== 'SIGTERM' && signal !== 'SIGKILL';
-      
-      // Cleanup associated services to prevent memory/API quota leaks
-      try {
-        stopChatbot(streamId);
-        stopStreamMonitoring(streamId);
-      } catch (err) {
-        logEvent('WARN', 'FFmpeg Server', `Gagal membersihkan service terkait stream #${streamId}: ${err.message}`);
-      }
-      
-      // Helper function to cleanup YouTube broadcast & stream key
-      const triggerYoutubeCleanup = async () => {
-        const streamRow = db.prepare('SELECT campaign_id, youtube_broadcast_id, youtube_stream_id FROM streams WHERE id = ?').get(streamId);
-        if (streamRow && streamRow.youtube_broadcast_id && streamRow.campaign_id) {
-          const campRow = db.prepare('SELECT config_json FROM campaigns WHERE id = ?').get(streamRow.campaign_id);
-          if (campRow) {
-            try {
-              const cfg = JSON.parse(campRow.config_json || '{}');
-              const channelId = cfg.youtubeChannelId || cfg.channelId;
-              if (channelId) {
-                await cleanupFailedStream(channelId, streamRow.youtube_broadcast_id, streamRow.youtube_stream_id);
-              }
-            } catch (e) {
-              logEvent('WARN', 'FFmpeg Server', 'Gagal cleanup YouTube: ' + e.message);
-            }
-          }
-        }
-      };
-
-      if (!isError) {
-        db.prepare('UPDATE streams SET status = ?, stopped_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run('Stopped', new Date().toISOString(), streamId);
-        logEvent('INFO', 'FFmpeg Server', `Stream #${streamId} berhenti normal (kode: ${code}, signal: ${signal})`);
-        notifyStreamStopped({ campaignName, streamId }).catch(e => logEvent('ERROR', 'Telegram', e.message));
-        // Fitur 5: Notifikasi in-app stream stop
-        createNotification('stream_stop', 'Stream Dihentikan', `Campaign "${campaignName}" telah selesai streaming.`, { streamId, campaignName });
-        // Fitur 7: Webhook outbound
-        triggerWebhooks('stream.stop', { streamId, campaignName });
-        triggerYoutubeCleanup(); // Hapus key/broadcast jika menggantung
+function scheduleAutoStop(streamId, campaignId) {
+  cancelAutoStop(streamId);
+  const check = () => {
+    autoStopTimers.delete(streamId);
+    try {
+      const status = getStreamStatus(streamId);
+      if (!status || !ACTIVE_STREAM_STATUSES.includes(status)) return;
+      const stopAt = getEffectiveStopTime(streamId);
+      if (!stopAt) return;
+      const remaining = stopAt - Date.now();
+      if (remaining > 1000) {
+        autoStopTimers.set(streamId, setTimeout(check, Math.min(remaining, MAX_TIMEOUT_MS)));
         return;
       }
-
-      if (attempt <= maxRetries) {
-        // Cek apakah waktu jadwal sudah habis dan tidak ada delay Smart Stop
-        const streamRow = db.prepare('SELECT smart_stop_delayed_until FROM streams WHERE id = ?').get(streamId);
-        if (streamRow && streamRow.smart_stop_delayed_until) {
-          const stopTime = new Date(streamRow.smart_stop_delayed_until).getTime();
-          if (Date.now() >= stopTime) {
-            db.prepare('UPDATE streams SET status = ?, stopped_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-              .run('Stopped', new Date().toISOString(), streamId);
-            logEvent('INFO', 'FFmpeg Server', `Stream #${streamId} terputus setelah batas waktu. Tidak auto-reconnect.`);
-            notifyStreamStopped({ campaignName, streamId }).catch(e => logEvent('ERROR', 'Telegram', e.message));
-            return;
-          }
-        }
-
-        db.prepare('UPDATE streams SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run('Reconnecting', streamId);
-        logEvent('WARN', 'FFmpeg Server', `Stream #${streamId} terputus. Mencoba reconnect ${attempt}/${maxRetries} dalam ${delaySeconds} detik...`);
-        
-        notifyStreamReconnecting({ campaignName, attempt, maxRetries, delaySeconds })
-          .catch(e => logEvent('ERROR', 'Telegram', e.message));
-        
-        // Fitur 5: Notifikasi in-app reconnecting
-        createNotification('stream_error', 'Stream Terputus - Reconnecting', `Campaign "${campaignName}" terputus. Mencoba reconnect ${attempt}/${maxRetries}...`, { streamId, campaignName, attempt, maxRetries });
-        
-        // BUG-009 FIX: Stop chatbot dan monitoring sebelum reconnect agar tidak kirim ke broadcast invalid
-        try {
-          stopChatbot(streamId);
-          stopStreamMonitoring(streamId);
-        } catch (err) {
-          logEvent('WARN', 'FFmpeg Server', `Gagal membersihkan service sebelum reconnect #${streamId}: ${err.message}`);
-        }
-
-        setTimeout(() => {
-           const currentStatus = db.prepare('SELECT status FROM streams WHERE id = ?').get(streamId);
-           if (!currentStatus || currentStatus.status === 'Stopped' || currentStatus.status === 'Stopping') {
-               return; // aborted by user
-           }
-           attempt++;
-           spawnProcess();
-        }, delaySeconds * 1000);
-
+      logEvent('INFO', 'Scheduler', `Durasi stream #${streamId} telah habis. Menghentikan stream secara otomatis.`);
+      if (campaignId) {
+        import('./streamManager.js')
+          .then(({ stopActiveCampaignStream }) => stopActiveCampaignStream(campaignId, { streamId }))
+          .catch((e) => logEvent('ERROR', 'Scheduler', `Gagal auto-stop stream #${streamId}: ${e.message}`));
       } else {
-        db.prepare('UPDATE streams SET status = ?, stopped_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run('Error', new Date().toISOString(), streamId);
-        logEvent('ERROR', 'FFmpeg Server', `Stream #${streamId} gagal reconnect setelah ${maxRetries} kali percobaan.`);
-        
-        notifyStreamError({
-          campaignName,
-          error: `FFmpeg gagal reconnect setelah ${maxRetries} percobaan. (kode: ${code}, signal: ${signal})`
-        }).catch(e => logEvent('ERROR', 'Telegram', e.message));
-
-        // Fitur 5: Notifikasi in-app stream error
-        createNotification('stream_error', 'Stream Error', `Campaign "${campaignName}" gagal reconnect setelah ${maxRetries} percobaan.`, { streamId, campaignName, code, signal });
-        // Fitur 7: Webhook outbound
-        triggerWebhooks('stream.error', { streamId, campaignName, code, signal });
-        triggerYoutubeCleanup(); // Hapus key/broadcast karena gagal reconnect
+        stopFfmpegStream(streamId);
       }
-    });
+    } catch (e) {
+      logEvent('ERROR', 'Scheduler', `Gagal mengecek auto-stop stream #${streamId}: ${e.message}`);
+    }
+  };
+  const stopAt = getEffectiveStopTime(streamId);
+  if (!stopAt) return;
+  autoStopTimers.set(streamId, setTimeout(check, Math.min(Math.max(stopAt - Date.now(), 0), MAX_TIMEOUT_MS)));
+}
 
-    return child.pid;
+// ── Cleanup YouTube setelah stream berakhir ──────────────────────────────────
+
+async function cleanupYoutubeAfterExit(streamId, { manual }) {
+  const row = db.prepare('SELECT campaign_id, youtube_broadcast_id, youtube_stream_id FROM streams WHERE id = ?').get(streamId);
+  if (!row?.youtube_broadcast_id || !row.campaign_id) return;
+  const campRow = db.prepare('SELECT config_json FROM campaigns WHERE id = ?').get(row.campaign_id);
+  if (!campRow) return;
+  try {
+    const cfg = JSON.parse(campRow.config_json || '{}');
+    const channelId = cfg.youtubeChannelId || cfg.channelId;
+    if (!channelId) return;
+    // Stop manual: broadcast di-complete oleh streamManager; di sini hanya stream key yang dibersihkan.
+    await cleanupFailedStream(channelId, manual ? null : row.youtube_broadcast_id, row.youtube_stream_id);
+  } catch (e) {
+    logEvent('WARN', 'FFmpeg Server', `Gagal cleanup YouTube: ${e.message}`);
+  }
+}
+
+// ── Lifecycle proses ─────────────────────────────────────────────────────────
+
+function launch(streamId, ctx) {
+  const { args, secrets, campaignName, label } = ctx;
+  let child;
+  try {
+    child = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err) {
+    handleEnded(streamId, ctx, { child: null, startedMs: Date.now(), code: null, signal: null, spawnError: err });
+    return null;
+  }
+  const startedMs = Date.now();
+  let finished = false;
+  const finish = (code, signal, spawnError) => {
+    if (finished) return;
+    finished = true;
+    handleEnded(streamId, ctx, { child, startedMs, code, signal, spawnError });
+  };
+
+  // Tanpa listener 'error', kegagalan spawn (ENOENT/EACCES) membuat seluruh server crash.
+  child.on('error', (err) => finish(null, null, err));
+  child.on('exit', (code, signal) => finish(code, signal, null));
+
+  if (!child.pid) return null; // 'error' akan dipancarkan dan ditangani di atas
+
+  runningProcesses.set(streamId, { process: child, startedAt: ctx.startedAt, args, campaignName });
+  db.prepare('UPDATE streams SET status = ?, pid = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Online', child.pid, streamId);
+  logEvent('FFMPEG', 'FFmpeg Server', `${label} #${streamId} dimulai dengan PID ${child.pid} (Attempt ${ctx.attempt})`);
+
+  if (ctx.attempt === 1 && !ctx.announced) {
+    ctx.announced = true;
+    ctx.onFirstStart?.(child.pid);
   }
 
-  const initialPid = spawnProcess();
-  return { streamId, pid: initialPid, args };
+  const handleOutput = (buffer) => {
+    for (const raw of buffer.toString().split(/[\r\n]+/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.includes('frame=') && (line.includes('fps=') || line.includes('bitrate='))) {
+        const parsed = parseHealthFromStderr(line);
+        if (parsed) streamHealth.set(streamId, { ...parsed, updatedAt: new Date().toISOString() });
+        continue;
+      }
+      if (line.includes('bitrate=')) continue;
+      logEvent('FFMPEG', 'FFmpeg Server', redact(line, secrets).slice(0, 500));
+    }
+  };
+  child.stdout.on('data', handleOutput);
+  child.stderr.on('data', handleOutput);
+  return child.pid;
+}
+
+function finalizeStopped(streamId, ctx, { manual, code, signal }) {
+  setStreamStatus(streamId, 'Stopped', true);
+  cancelAutoStop(streamId);
+  try { stopChatbot(streamId); stopStreamMonitoring(streamId); } catch { /* abaikan */ }
+  logEvent('INFO', 'FFmpeg Server', `${ctx.label} #${streamId} berhenti (kode: ${code}, signal: ${signal})`);
+  notifyStreamStopped({ campaignName: ctx.campaignName, streamId }).catch((e) => logEvent('ERROR', 'Telegram', e.message));
+  createNotification('stream_stop', `${ctx.label} Dihentikan`, `Campaign "${ctx.campaignName}" telah selesai streaming.`, { streamId, campaignName: ctx.campaignName });
+  triggerWebhooks('stream.stop', { streamId, campaignName: ctx.campaignName });
+  cleanupYoutubeAfterExit(streamId, { manual }).catch(() => {});
+  if (!manual) resetCampaignStatusIfIdle(ctx.campaignId);
+}
+
+function finalizeError(streamId, ctx, { code, signal, spawnError }) {
+  setStreamStatus(streamId, 'Error', true);
+  cancelAutoStop(streamId);
+  try { stopChatbot(streamId); stopStreamMonitoring(streamId); } catch { /* abaikan */ }
+  const reason = spawnError
+    ? `FFmpeg tidak bisa dijalankan (${spawnError.code || spawnError.message}). Periksa FFMPEG_PATH.`
+    : `FFmpeg gagal reconnect setelah ${MAX_RETRIES} percobaan. (kode: ${code}, signal: ${signal})`;
+  logEvent('ERROR', 'FFmpeg Server', `${ctx.label} #${streamId}: ${reason}`);
+  notifyStreamError({ campaignName: ctx.campaignName, error: reason }).catch((e) => logEvent('ERROR', 'Telegram', e.message));
+  createNotification('stream_error', `${ctx.label} Error`, `Campaign "${ctx.campaignName}": ${reason}`, { streamId, campaignName: ctx.campaignName, code, signal });
+  triggerWebhooks('stream.error', { streamId, campaignName: ctx.campaignName, code, signal });
+  cleanupYoutubeAfterExit(streamId, { manual: false }).catch(() => {});
+  resetCampaignStatusIfIdle(ctx.campaignId);
+}
+
+function handleEnded(streamId, ctx, { child, startedMs, code, signal, spawnError }) {
+  const entry = runningProcesses.get(streamId);
+  if (!child || entry?.process === child) runningProcesses.delete(streamId);
+  const killTimer = killTimers.get(streamId);
+  if (killTimer) { clearTimeout(killTimer); killTimers.delete(streamId); }
+  streamHealth.delete(streamId);
+
+  const status = getStreamStatus(streamId);
+  const manual = status === 'Stopping' || status === 'Stopped';
+
+  if (spawnError) {
+    // Binary tidak ada / tidak bisa dieksekusi: reconnect tidak akan membantu.
+    if (manual) return finalizeStopped(streamId, ctx, { manual, code, signal });
+    return finalizeError(streamId, ctx, { code, signal, spawnError });
+  }
+
+  // Stop manual sudah ditandai lewat status 'Stopping'. Sinyal dari luar (mis. OOM killer
+  // mengirim SIGKILL) dianggap putus dan ikut reconnect.
+  const isError = !manual && (Boolean(signal) || code !== 0);
+  if (!isError) return finalizeStopped(streamId, ctx, { manual, code, signal });
+
+  // Stream yang sempat stabil → hitungan reconnect mulai dari awal lagi.
+  if (Date.now() - startedMs >= STABLE_RUN_MS) ctx.attempt = 1;
+
+  const stopAt = getEffectiveStopTime(streamId);
+  if (stopAt && Date.now() >= stopAt) {
+    logEvent('INFO', 'FFmpeg Server', `${ctx.label} #${streamId} terputus setelah batas waktu. Tidak auto-reconnect.`);
+    return finalizeStopped(streamId, ctx, { manual: false, code, signal });
+  }
+
+  if (ctx.attempt > MAX_RETRIES) return finalizeError(streamId, ctx, { code, signal, spawnError: null });
+
+  setStreamStatus(streamId, 'Reconnecting');
+  logEvent('WARN', 'FFmpeg Server', `${ctx.label} #${streamId} terputus. Mencoba reconnect ${ctx.attempt}/${MAX_RETRIES} dalam ${RECONNECT_DELAY_SECONDS} detik...`);
+  notifyStreamReconnecting({ campaignName: ctx.campaignName, attempt: ctx.attempt, maxRetries: MAX_RETRIES, delaySeconds: RECONNECT_DELAY_SECONDS })
+    .catch((e) => logEvent('ERROR', 'Telegram', e.message));
+  createNotification('stream_error', `${ctx.label} Terputus - Reconnecting`, `Campaign "${ctx.campaignName}" terputus. Mencoba reconnect ${ctx.attempt}/${MAX_RETRIES}...`, { streamId, campaignName: ctx.campaignName, attempt: ctx.attempt, maxRetries: MAX_RETRIES });
+
+  // Chatbot & monitoring dibiarkan berjalan: broadcast YouTube tetap sama setelah reconnect.
+  const timer = setTimeout(() => {
+    reconnectTimers.delete(streamId);
+    if (getStreamStatus(streamId) !== 'Reconnecting') return; // dibatalkan oleh user
+    ctx.attempt += 1;
+    launch(streamId, ctx);
+  }, RECONNECT_DELAY_SECONDS * 1000);
+  reconnectTimers.set(streamId, timer);
+}
+
+function campaignNameOf(campaignId) {
+  if (!campaignId) return 'Campaign #Unknown';
+  return db.prepare('SELECT name FROM campaigns WHERE id = ?').get(campaignId)?.name || `Campaign #${campaignId}`;
+}
+
+function plannedStopFrom(durationMinutes) {
+  const mins = Number(durationMinutes);
+  return Number.isFinite(mins) && mins > 0 ? new Date(Date.now() + mins * 60000).toISOString() : null;
+}
+
+export function startFfmpegStream({ campaignId = null, platform = 'Manual RTMP', inputPath, rtmpUrl, streamKey, encoder, durationMinutes }) {
+  const resolvedInput = resolveInputPath(inputPath);
+  const outputUrl = buildOutputUrl({ rtmpUrl, streamKey });
+  const args = ['-hide_banner', '-re', '-stream_loop', '-1', '-i', resolvedInput, ...encoderArgs(encoder), '-f', 'flv', outputUrl];
+  const startedAt = new Date().toISOString();
+  const plannedStopTime = plannedStopFrom(durationMinutes);
+  const campaignName = campaignNameOf(campaignId);
+  const key = String(streamKey || '').trim();
+
+  const insert = db.prepare(`
+    INSERT INTO streams (campaign_id, platform, status, rtmp_url, started_at, planned_stop_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(campaignId, platform, 'Starting', maskOutputUrl(outputUrl, key), startedAt, plannedStopTime);
+  const streamId = Number(insert.lastInsertRowid);
+
+  const ctx = {
+    label: 'Stream', campaignId, campaignName, args, startedAt, attempt: 1,
+    secrets: [key, outputUrl],
+    onFirstStart: (pid) => {
+      const isStreamCopy = !encoder?.mode || encoder.mode === 'Stream Copy (CPU ringan)';
+      notifyStreamStarted({
+        campaignName, platform, pid, streamId,
+        chosenVideo: path.basename(resolvedInput),
+        resolution: isStreamCopy ? 'Original (Copy)' : (encoder?.resolution || '1080p Full HD'),
+        targetDuration: plannedStopTime ? `${durationMinutes} Menit` : 'Non-stop (Loop)',
+        serverMem: `${(os.freemem() / 1024 ** 3).toFixed(2)}GB / ${(os.totalmem() / 1024 ** 3).toFixed(2)}GB`,
+      }).catch((e) => logEvent('ERROR', 'Telegram', e.message));
+      createNotification('stream_start', 'Stream Dimulai', `Campaign "${campaignName}" mulai live di ${platform}.`, { streamId, campaignName, platform });
+      triggerWebhooks('stream.start', { streamId, campaignName, platform });
+    },
+  };
+
+  const pid = launch(streamId, ctx);
+  if (plannedStopTime) scheduleAutoStop(streamId, campaignId);
+  return { streamId, pid };
 }
 
 /**
@@ -309,212 +409,81 @@ export function startFfmpegStream({ campaignId = null, platform = 'Manual RTMP',
  * targets = [{ name, rtmpUrl, streamKey }, ...]
  */
 export function startSimulcastStream({ campaignId = null, platform = 'Simulcast', inputPath, targets, encoder, durationMinutes }) {
-  if (!targets || targets.length < 2) throw new Error('Simulcast membutuhkan minimal 2 target.');
-  if (targets.length > 5) throw new Error('Simulcast maksimal 5 target.');
-  if (!inputPath) throw new Error('Path video input wajib diisi.');
+  if (!Array.isArray(targets) || targets.length < 2) throw Object.assign(new Error('Simulcast membutuhkan minimal 2 target.'), { status: 400 });
+  if (targets.length > 5) throw Object.assign(new Error('Simulcast maksimal 5 target.'), { status: 400 });
+  const resolvedInput = resolveInputPath(inputPath);
+
+  const outputUrls = targets.map((t) => buildOutputUrl({ rtmpUrl: t.rtmpUrl, streamKey: t.streamKey }));
+  const teeTargets = outputUrls.map((url) => `[f=flv:onfail=ignore]${url}`).join('|');
+  const args = ['-hide_banner', '-re', '-stream_loop', '-1', '-i', resolvedInput, ...encoderArgs(encoder), '-f', 'tee', teeTargets];
 
   const startedAt = new Date().toISOString();
-  const plannedStopTime = durationMinutes ? new Date(Date.now() + durationMinutes * 60000).toISOString() : null;
-
-  let campaignName = `Campaign #${campaignId || 'Unknown'}`;
-  if (campaignId) {
-    const campRow = db.prepare('SELECT name FROM campaigns WHERE id = ?').get(campaignId);
-    if (campRow) campaignName = campRow.name;
-  }
-
-  // Build output URLs
-  const outputUrls = targets.map(({ rtmpUrl, streamKey }) => {
-    const base = String(rtmpUrl || '').trim();
-    const key = String(streamKey || '').trim();
-    if (!base) throw new Error('RTMP URL target wajib diisi.');
-    return key ? (base.endsWith('/') ? `${base}${key}` : `${base}/${key}`) : base;
-  });
-
-  const mode = encoder?.mode || 'Stream Copy (CPU ringan)';
-  const isStreamCopy = mode === 'Stream Copy (CPU ringan)';
-
-  // Bangun argumen FFmpeg dengan -f tee untuk efisiensi
-  const args = ['-re', '-stream_loop', '-1', '-i', inputPath];
-
-  if (isStreamCopy) {
-    // Copy mode: -c copy -f tee
-    args.push('-c', 'copy');
-    const teeTargets = outputUrls.map((url) => `[f=flv]${url}`).join('|');
-    args.push('-f', 'tee', teeTargets);
-  } else {
-    // Re-encode mode
-    const presetByResolution = {
-      '720p HD': { scale: '1280:720', bitrate: '3000k', maxrate: '3500k', bufsize: '6000k' },
-      '1080p Full HD': { scale: '1920:1080', bitrate: '4500k', maxrate: '5000k', bufsize: '9000k' },
-    };
-    const selected = presetByResolution[encoder?.resolution] || presetByResolution['1080p Full HD'];
-    const fps = String(encoder?.fps || '30 FPS').replace(/[^0-9]/g, '') || '30';
-    args.push(
-      '-vf', `scale=${selected.scale}`,
-      '-r', fps,
-      '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-b:v', selected.bitrate,
-      '-maxrate', selected.maxrate,
-      '-bufsize', selected.bufsize,
-      '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac',
-      '-b:a', '128k',
-      '-ar', '44100'
-    );
-    const teeTargets = outputUrls.map((url) => `[f=flv]${url}`).join('|');
-    args.push('-f', 'tee', teeTargets);
-  }
+  const plannedStopTime = plannedStopFrom(durationMinutes);
+  const campaignName = campaignNameOf(campaignId);
+  const keys = targets.map((t) => String(t.streamKey || '').trim());
 
   const insert = db.prepare(`
-    INSERT INTO streams (campaign_id, platform, status, rtmp_url, started_at, smart_stop_delayed_until, simulcast_targets_json)
+    INSERT INTO streams (campaign_id, platform, status, rtmp_url, started_at, planned_stop_at, simulcast_targets_json)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(
-    campaignId,
-    platform,
-    'Starting',
-    outputUrls[0].replace(/\/[^/]+$/, '/***'), // Sembunyikan stream key
-    startedAt,
-    plannedStopTime,
+    campaignId, platform, 'Starting',
+    maskOutputUrl(outputUrls[0], keys[0]),
+    startedAt, plannedStopTime,
     JSON.stringify(targets.map(({ name, rtmpUrl }) => ({ name, rtmpUrl })))
   );
-
   const streamId = Number(insert.lastInsertRowid);
+  const names = targets.map((t) => t.name).join(', ');
 
-  let attempt = 1;
-  const maxRetries = 3;
-  const delaySeconds = 10;
-
-  function spawnProcess() {
-    const child = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    runningProcesses.set(streamId, { process: child, startedAt, args, campaignName });
-    db.prepare('UPDATE streams SET status = ?, pid = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Online', child.pid, streamId);
-    logEvent('FFMPEG', 'FFmpeg Server', `Simulcast #${streamId} dimulai dengan PID ${child.pid} — ${targets.length} target: ${targets.map((t) => t.name).join(', ')} (Attempt ${attempt})`);
-
-    if (attempt === 1) {
-      // Fitur 5: Notifikasi in-app
-      createNotification('stream_start', 'Simulcast Dimulai', `Campaign "${campaignName}" mulai simulcast ke ${targets.length} platform: ${targets.map((t) => t.name).join(', ')}.`, { streamId, campaignName, targets: targets.map((t) => t.name) });
-      // Fitur 7: Webhook outbound
+  const ctx = {
+    label: 'Simulcast', campaignId, campaignName, args, startedAt, attempt: 1,
+    secrets: [...keys, ...outputUrls],
+    onFirstStart: () => {
+      createNotification('stream_start', 'Simulcast Dimulai', `Campaign "${campaignName}" mulai simulcast ke ${targets.length} platform: ${names}.`, { streamId, campaignName, targets: targets.map((t) => t.name) });
       triggerWebhooks('stream.start', { streamId, campaignName, platform, targets: targets.map((t) => t.name) });
-    }
+    },
+  };
 
-    child.stdout.on('data', (buffer) => {
-      const line = buffer.toString().trim();
-      if (line && !line.startsWith('frame=') && !line.includes('bitrate=')) {
-        logEvent('FFMPEG', 'FFmpeg Server', line.slice(0, 500));
-      }
-    });
-
-    child.stderr.on('data', (buffer) => {
-      const line = buffer.toString().trim();
-      if (line.startsWith('frame=') || (line.includes('frame=') && line.includes('fps='))) {
-        const parsed = parseHealthFromStderr(line);
-        if (parsed) streamHealth.set(streamId, { ...parsed, updatedAt: new Date().toISOString() });
-        return;
-      }
-      if (line && !line.includes('bitrate=')) {
-        logEvent('FFMPEG', 'FFmpeg Server', line.slice(0, 500));
-      }
-    });
-
-    child.on('exit', (code, signal) => {
-      const dbRow = db.prepare('SELECT status FROM streams WHERE id = ?').get(streamId);
-      const isManualStop = dbRow && dbRow.status === 'Stopping';
-
-      runningProcesses.delete(streamId);
-      streamHealth.delete(streamId);
-      const isError = !isManualStop && code !== 0 && signal !== 'SIGTERM' && signal !== 'SIGKILL';
-
-      if (!isError) {
-        db.prepare('UPDATE streams SET status = ?, stopped_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run('Stopped', new Date().toISOString(), streamId);
-        logEvent('INFO', 'FFmpeg Server', `Simulcast #${streamId} selesai (kode: ${code}, signal: ${signal})`);
-        notifyStreamStopped({ campaignName, streamId }).catch(e => logEvent('ERROR', 'Telegram', e.message));
-        createNotification('stream_stop', 'Simulcast Dihentikan', `Campaign "${campaignName}" telah selesai simulcast.`, { streamId, campaignName });
-        triggerWebhooks('stream.stop', { streamId, campaignName });
-        return;
-      }
-
-      if (attempt <= maxRetries) {
-        // Cek apakah waktu jadwal sudah habis
-        const streamRow = db.prepare('SELECT smart_stop_delayed_until FROM streams WHERE id = ?').get(streamId);
-        if (streamRow && streamRow.smart_stop_delayed_until) {
-          const stopTime = new Date(streamRow.smart_stop_delayed_until).getTime();
-          if (Date.now() >= stopTime) {
-            db.prepare('UPDATE streams SET status = ?, stopped_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-              .run('Stopped', new Date().toISOString(), streamId);
-            logEvent('INFO', 'FFmpeg Server', `Simulcast #${streamId} terputus setelah batas waktu. Tidak auto-reconnect.`);
-            notifyStreamStopped({ campaignName, streamId }).catch(e => logEvent('ERROR', 'Telegram', e.message));
-            return;
-          }
-        }
-
-        db.prepare('UPDATE streams SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run('Reconnecting', streamId);
-        logEvent('WARN', 'FFmpeg Server', `Simulcast #${streamId} terputus. Mencoba reconnect ${attempt}/${maxRetries} dalam ${delaySeconds} detik...`);
-
-        notifyStreamReconnecting({ campaignName, attempt, maxRetries, delaySeconds })
-          .catch(e => logEvent('ERROR', 'Telegram', e.message));
-
-        createNotification('stream_error', 'Simulcast Terputus - Reconnecting', `Simulcast "${campaignName}" terputus. Mencoba reconnect ${attempt}/${maxRetries}...`, { streamId, campaignName, attempt, maxRetries });
-
-        setTimeout(() => {
-          const currentStatus = db.prepare('SELECT status FROM streams WHERE id = ?').get(streamId);
-          if (!currentStatus || currentStatus.status === 'Stopped' || currentStatus.status === 'Stopping') {
-            return; // aborted by user
-          }
-          attempt++;
-          spawnProcess();
-        }, delaySeconds * 1000);
-
-      } else {
-        db.prepare('UPDATE streams SET status = ?, stopped_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run('Error', new Date().toISOString(), streamId);
-        logEvent('ERROR', 'FFmpeg Server', `Simulcast #${streamId} gagal reconnect setelah ${maxRetries} kali percobaan.`);
-
-        notifyStreamError({
-          campaignName,
-          error: `FFmpeg simulcast gagal reconnect setelah ${maxRetries} percobaan. (kode: ${code}, signal: ${signal})`
-        }).catch(e => logEvent('ERROR', 'Telegram', e.message));
-
-        createNotification('stream_error', 'Simulcast Error', `Simulcast "${campaignName}" gagal reconnect setelah ${maxRetries} percobaan.`, { streamId, campaignName, code, signal });
-        triggerWebhooks('stream.error', { streamId, campaignName, code, signal });
-      }
-    });
-
-    return child.pid;
-  }
-
-  const initialPid = spawnProcess();
-  return { streamId, pid: initialPid, args };
+  const pid = launch(streamId, ctx);
+  if (plannedStopTime) scheduleAutoStop(streamId, campaignId);
+  return { streamId, pid };
 }
 
 export function stopFfmpegStream(streamId) {
   const numericId = Number(streamId);
-  const item = runningProcesses.get(numericId);
-  if (!item) {
-    db.prepare('UPDATE streams SET status = ?, stopped_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .run('Stopped', new Date().toISOString(), numericId);
-    return { stopped: false, message: 'Process tidak aktif, status database diset berhenti.' };
+  cancelAutoStop(numericId);
+
+  const pendingReconnect = reconnectTimers.get(numericId);
+  if (pendingReconnect) {
+    clearTimeout(pendingReconnect);
+    reconnectTimers.delete(numericId);
   }
 
-  // BUG-M6 FIX: Tandai stream sebagai 'Stopping' di DB SEBELUM mengirim SIGTERM.
-  // Ini memastikan bahwa saat handler exit berjalan, pengecekan status DB menunjukkan
-  // 'Stopping' sehingga logika reconnect tidak akan melanjutkan spawn process baru.
-  db.prepare('UPDATE streams SET status = ?, stopped_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-    .run('Stopping', new Date().toISOString(), numericId);
-  
-  // Hapus dari map SEBELUM kill agar handler exit tidak menemukan entry di runningProcesses
-  runningProcesses.delete(numericId);
-  
-  // Kirim sinyal stop
+  const item = runningProcesses.get(numericId);
+  if (!item) {
+    setStreamStatus(numericId, 'Stopped', true);
+    try { stopChatbot(numericId); stopStreamMonitoring(numericId); } catch { /* abaikan */ }
+    return { stopped: Boolean(pendingReconnect), message: 'Process tidak aktif, status database diset berhenti.' };
+  }
+
+  // Tandai 'Stopping' SEBELUM SIGTERM agar handler exit tahu ini stop manual (tidak reconnect).
+  setStreamStatus(numericId, 'Stopping', true);
   try {
     item.process.kill('SIGTERM');
   } catch (e) {
-    // Process mungkin sudah mati — abaikan error ini
     logEvent('WARN', 'FFmpeg Server', `Gagal mengirim SIGTERM ke stream #${numericId}: ${e.message}`);
   }
-  
+  // Eskalasi ke SIGKILL bila ffmpeg menggantung (misalnya koneksi RTMP macet).
+  if (!killTimers.has(numericId)) {
+    killTimers.set(numericId, setTimeout(() => {
+      killTimers.delete(numericId);
+      const still = runningProcesses.get(numericId);
+      if (still?.process === item.process) {
+        logEvent('WARN', 'FFmpeg Server', `Stream #${numericId} tidak berhenti dalam ${KILL_GRACE_MS / 1000} detik, mengirim SIGKILL.`);
+        try { item.process.kill('SIGKILL'); } catch { /* sudah mati */ }
+      }
+    }, KILL_GRACE_MS));
+  }
+
   logEvent('INFO', 'FFmpeg Server', `Perintah stop dikirim ke stream #${numericId}`);
   return { stopped: true };
 }

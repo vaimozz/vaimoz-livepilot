@@ -11,6 +11,12 @@ import { db, logEvent } from '../db/database.js';
 
 const TELEGRAM_API = 'https://api.telegram.org/bot';
 
+// parse_mode HTML: teks dinamis (nama kampanye, judul, nama file) wajib di-escape,
+// jika tidak Telegram menolak pesan yang mengandung <, > atau &.
+function esc(value) {
+  return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function getTelegramConfig() {
   const tokenRow = db.prepare("SELECT value FROM settings WHERE key = 'telegram_bot_token'").get();
   const chatRow  = db.prepare("SELECT value FROM settings WHERE key = 'telegram_chat_id'").get();
@@ -61,13 +67,13 @@ export async function notifyStreamStarted({ campaignName, platform, chosenTitle,
   const lines = [
     `🔴 <b>LIVE DIMULAI</b>`,
     ``,
-    `📌 <b>Kampanye:</b> ${campaignName}`,
-    `🎬 <b>Platform:</b> ${platform}`,
-    chosenTitle ? `📝 <b>Judul:</b> ${chosenTitle}` : null,
-    chosenVideo ? `🎥 <b>Video:</b> ${chosenVideo}` : null,
-    resolution  ? `📺 <b>Kualitas:</b> ${resolution}` : null,
-    targetDuration ? `⏱ <b>Target Durasi:</b> ${targetDuration}` : null,
-    watchUrl    ? `🔗 <b>Tonton Live:</b> ${watchUrl}` : null,
+    `📌 <b>Kampanye:</b> ${esc(campaignName)}`,
+    `🎬 <b>Platform:</b> ${esc(platform)}`,
+    chosenTitle ? `📝 <b>Judul:</b> ${esc(chosenTitle)}` : null,
+    chosenVideo ? `🎥 <b>Video:</b> ${esc(chosenVideo)}` : null,
+    resolution  ? `📺 <b>Kualitas:</b> ${esc(resolution)}` : null,
+    targetDuration ? `⏱ <b>Target Durasi:</b> ${esc(targetDuration)}` : null,
+    watchUrl    ? `🔗 <b>Tonton Live:</b> ${esc(watchUrl)}` : null,
     ``,
     `⏱ ${new Date().toLocaleString('id-ID')}`,
   ].filter(Boolean);
@@ -79,10 +85,10 @@ export async function notifyStreamStopped({ campaignName, streamId, duration, co
   const lines = [
     `⏹ <b>STREAM DIHENTIKAN</b>`,
     ``,
-    `📌 <b>Kampanye:</b> ${campaignName}`,
-    reason            ? `ℹ️ <b>Alasan:</b> ${reason}` : null,
-    duration          ? `⏱ <b>Durasi Aktual:</b> ${duration}` : null,
-    concurrentViewers !== undefined ? `👥 <b>Penonton Terakhir:</b> ${concurrentViewers}` : null,
+    `📌 <b>Kampanye:</b> ${esc(campaignName)}`,
+    reason            ? `ℹ️ <b>Alasan:</b> ${esc(reason)}` : null,
+    duration          ? `⏱ <b>Durasi Aktual:</b> ${esc(duration)}` : null,
+    concurrentViewers !== undefined ? `👥 <b>Penonton Terakhir:</b> ${esc(concurrentViewers)}` : null,
     ``,
     `🕐 ${new Date().toLocaleString('id-ID')}`,
   ].filter(Boolean);
@@ -94,8 +100,8 @@ export async function notifyStreamError({ campaignName, error }) {
   return sendTelegram([
     `❌ <b>ERROR STREAM</b>`,
     ``,
-    `📌 <b>Kampanye:</b> ${campaignName}`,
-    `⚠️ <b>Error:</b> ${error}`,
+    `📌 <b>Kampanye:</b> ${esc(campaignName)}`,
+    `⚠️ <b>Error:</b> ${esc(error)}`,
     ``,
     `🕐 ${new Date().toLocaleString('id-ID')}`,
   ].join('\n'));
@@ -106,10 +112,10 @@ export async function notifyStreamReconnecting({ campaignName, attempt, maxRetri
   return sendTelegram([
     `🔄 <b>RECONNECTING STREAM</b>`,
     ``,
-    `📌 <b>Kampanye:</b> ${campaignName}`,
+    `📌 <b>Kampanye:</b> ${esc(campaignName)}`,
     `⚠️ <b>Status:</b> Koneksi terputus. Mencoba menyambung ulang...`,
-    `🔄 <b>Percobaan:</b> ${attempt} dari ${maxRetries}`,
-    `⏳ <b>Jeda:</b> ${delaySeconds} detik`,
+    `🔄 <b>Percobaan:</b> ${esc(attempt)} dari ${esc(maxRetries)}`,
+    `⏳ <b>Jeda:</b> ${esc(delaySeconds)} detik`,
     ``,
     `🕐 ${new Date().toLocaleString('id-ID')}`,
   ].join('\n'));
@@ -120,10 +126,10 @@ export async function notifyBroadcastLive({ campaignName, broadcastId, watchUrl,
   const lines = [
     `📡 <b>YOUTUBE BROADCAST LIVE</b>`,
     ``,
-    `📌 <b>Kampanye:</b> ${campaignName}`,
-    title       ? `📝 <b>Judul:</b> ${title}` : null,
-    broadcastId ? `🆔 <b>Broadcast ID:</b> ${broadcastId}` : null,
-    watchUrl    ? `🔗 <b>Tonton:</b> ${watchUrl}` : null,
+    `📌 <b>Kampanye:</b> ${esc(campaignName)}`,
+    title       ? `📝 <b>Judul:</b> ${esc(title)}` : null,
+    broadcastId ? `🆔 <b>Broadcast ID:</b> ${esc(broadcastId)}` : null,
+    watchUrl    ? `🔗 <b>Tonton:</b> ${esc(watchUrl)}` : null,
     ``,
     `🕐 ${new Date().toLocaleString('id-ID')}`,
   ].filter(Boolean);
@@ -135,9 +141,9 @@ export async function notifyViewerMilestone({ campaignName, viewers, watchUrl })
   const lines = [
     `🎉 <b>MILESTONE PENONTON</b>`,
     ``,
-    `📌 <b>Kampanye:</b> ${campaignName}`,
-    `👥 <b>Penonton sekarang:</b> ${viewers.toLocaleString()}`,
-    watchUrl ? `🔗 <b>Tonton:</b> ${watchUrl}` : null,
+    `📌 <b>Kampanye:</b> ${esc(campaignName)}`,
+    `👥 <b>Penonton sekarang:</b> ${esc(viewers.toLocaleString())}`,
+    watchUrl ? `🔗 <b>Tonton:</b> ${esc(watchUrl)}` : null,
     ``,
     `🕐 ${new Date().toLocaleString('id-ID')}`,
   ].filter(Boolean);
@@ -149,9 +155,9 @@ export async function notifySmartStopDelayed({ campaignName, viewers, threshold,
   return sendTelegram([
     `⏸ <b>SMART STOP DITUNDA</b>`,
     ``,
-    `📌 <b>Kampanye:</b> ${campaignName}`,
-    `👥 <b>Penonton:</b> ${viewers} (threshold: ${threshold})`,
-    `⏱ <b>Ditunda:</b> ${delayMinutes} menit`,
+    `📌 <b>Kampanye:</b> ${esc(campaignName)}`,
+    `👥 <b>Penonton:</b> ${esc(viewers)} (threshold: ${esc(threshold)})`,
+    `⏱ <b>Ditunda:</b> ${esc(delayMinutes)} menit`,
     ``,
     `🕐 ${new Date().toLocaleString('id-ID')}`,
   ].join('\n'));

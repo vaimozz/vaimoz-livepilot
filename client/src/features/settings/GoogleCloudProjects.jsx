@@ -16,9 +16,11 @@ export default function GoogleCloudProjects() {
       const data = await api.settings.get();
       
       setPrimary({
-        clientId: data.settings?.google_client_id || '',
-        clientSecret: data.settings?.google_client_secret || '',
-        redirectUri: data.settings?.google_redirect_uri || 'http://localhost:3000/api/youtube/callback',
+        clientId: typeof data.settings?.google_client_id === 'string' ? data.settings.google_client_id : '',
+        // Secret tidak pernah dikirim server (hanya { set: true }); kosong = pertahankan nilai lama
+        clientSecret: '',
+        hasClientSecret: Boolean(data.settings?.google_client_secret?.set),
+        redirectUri: data.settings?.google_redirect_uri || `${window.location.origin}/api/youtube/callback`,
       });
 
       if (data.settings?.google_fallback_projects) {
@@ -49,7 +51,7 @@ export default function GoogleCloudProjects() {
         const projectData = {
           clientId: web.client_id,
           clientSecret: web.client_secret,
-          redirectUri: web.redirect_uris?.[0] || 'http://localhost:3000/api/youtube/callback',
+          redirectUri: web.redirect_uris?.[0] || `${window.location.origin}/api/youtube/callback`,
           name: web.project_id || 'Fallback Project'
         };
 
@@ -126,7 +128,7 @@ export default function GoogleCloudProjects() {
             </div>
             <div>
               <label className="block text-xs text-gray-500 mb-1">Client Secret</label>
-              <input type="password" readOnly value={primary.clientSecret} className="w-full bg-black/20 border border-white/10 rounded-lg px-4 py-2 text-sm text-gray-300 font-mono" />
+              <input type="password" readOnly value={primary.clientSecret} placeholder={primary.hasClientSecret ? "•••••••• (tersimpan)" : ""} className="w-full bg-black/20 border border-white/10 rounded-lg px-4 py-2 text-sm text-gray-300 font-mono" />
             </div>
           </div>
         ) : (

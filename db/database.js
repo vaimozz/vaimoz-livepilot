@@ -164,7 +164,7 @@ function runMigrations() {
       db.exec('ALTER TABLE streams ADD COLUMN youtube_live_chat_id TEXT');
     }
     if (!streamCols.includes('chatbot_status')) {
-      db.exec('ALTER TABLE streams ADD COLUMN chatbot_status TEXT DEFAULT "inactive"');
+      db.exec("ALTER TABLE streams ADD COLUMN chatbot_status TEXT DEFAULT 'inactive'");
     }
     if (!streamCols.includes('chatbot_started_at')) {
       db.exec('ALTER TABLE streams ADD COLUMN chatbot_started_at TEXT');
@@ -203,6 +203,16 @@ function runMigrations() {
     if (!streamCols.includes('smart_stop_reason')) {
       db.exec('ALTER TABLE streams ADD COLUMN smart_stop_reason TEXT');
     }
+    // Rencana waktu stop (durasi) dipisah dari perpanjangan Smart Stop
+    if (!streamCols.includes('planned_stop_at')) {
+      db.exec('ALTER TABLE streams ADD COLUMN planned_stop_at TEXT');
+    }
+
+    // Token JWT yang diterbitkan sebelum password diganti dianggap tidak valid
+    const userCols = db.prepare("PRAGMA table_info(users)").all().map((c) => c.name);
+    if (!userCols.includes('password_changed_at')) {
+      db.exec('ALTER TABLE users ADD COLUMN password_changed_at INTEGER');
+    }
 
     // Recurring schedule columns for campaigns
     const campaignCols = db.prepare("PRAGMA table_info(campaigns)").all().map((c) => c.name);
@@ -211,16 +221,16 @@ function runMigrations() {
       db.exec('ALTER TABLE campaigns ADD COLUMN recurring_enabled INTEGER DEFAULT 0');
     }
     if (!campaignCols.includes('recurring_type')) {
-      db.exec('ALTER TABLE campaigns ADD COLUMN recurring_type TEXT DEFAULT "once"');
+      db.exec("ALTER TABLE campaigns ADD COLUMN recurring_type TEXT DEFAULT 'once'");
     }
     if (!campaignCols.includes('recurring_days_json')) {
-      db.exec('ALTER TABLE campaigns ADD COLUMN recurring_days_json TEXT DEFAULT "[]"');
+      db.exec("ALTER TABLE campaigns ADD COLUMN recurring_days_json TEXT DEFAULT '[]'");
     }
     if (!campaignCols.includes('recurring_time')) {
       db.exec('ALTER TABLE campaigns ADD COLUMN recurring_time TEXT');
     }
     if (!campaignCols.includes('recurring_duration_mode')) {
-      db.exec('ALTER TABLE campaigns ADD COLUMN recurring_duration_mode TEXT DEFAULT "fixed"');
+      db.exec("ALTER TABLE campaigns ADD COLUMN recurring_duration_mode TEXT DEFAULT 'fixed'");
     }
     if (!campaignCols.includes('recurring_duration_minutes')) {
       db.exec('ALTER TABLE campaigns ADD COLUMN recurring_duration_minutes INTEGER');
@@ -235,7 +245,7 @@ function runMigrations() {
       db.exec('ALTER TABLE campaigns ADD COLUMN recurring_end_date TEXT');
     }
     if (!campaignCols.includes('recurring_timezone')) {
-      db.exec('ALTER TABLE campaigns ADD COLUMN recurring_timezone TEXT DEFAULT "Asia/Jakarta"');
+      db.exec("ALTER TABLE campaigns ADD COLUMN recurring_timezone TEXT DEFAULT 'Asia/Jakarta'");
     }
     if (!campaignCols.includes('last_executed_at')) {
       db.exec('ALTER TABLE campaigns ADD COLUMN last_executed_at TEXT');
@@ -339,7 +349,7 @@ function runMigrations() {
     
     const ytChannelCols = db.prepare("PRAGMA table_info(youtube_channels)").all().map((c) => c.name);
     if (!ytChannelCols.includes('fallback_tokens_json')) {
-      db.exec('ALTER TABLE youtube_channels ADD COLUMN fallback_tokens_json TEXT DEFAULT "{}"');
+      db.exec("ALTER TABLE youtube_channels ADD COLUMN fallback_tokens_json TEXT DEFAULT '{}'");
     }
 
     // ── FITUR 10: API Key Management ──────────────────────────────────────────

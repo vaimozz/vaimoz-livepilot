@@ -40,13 +40,13 @@ export function getAllConfiguredProjects() {
   
   // 1. Get primary from settings
   try {
-    const mainClientId = db.prepare("SELECT value FROM settings WHERE key = 'google_client_id'").get()?.value;
-    const mainSecret = db.prepare("SELECT value FROM settings WHERE key = 'google_client_secret'").get()?.value;
+    const mainClientId = db.prepare("SELECT value FROM settings WHERE key = 'google_client_id'").get()?.value || process.env.GOOGLE_CLIENT_ID;
+    const mainSecret = db.prepare("SELECT value FROM settings WHERE key = 'google_client_secret'").get()?.value || process.env.GOOGLE_CLIENT_SECRET;
     if (mainClientId && mainSecret) {
       projects.push({
         clientId: mainClientId,
         clientSecret: mainSecret,
-        redirectUri: db.prepare("SELECT value FROM settings WHERE key = 'google_redirect_uri'").get()?.value || 'http://localhost:3000/api/youtube/callback',
+        redirectUri: db.prepare("SELECT value FROM settings WHERE key = 'google_redirect_uri'").get()?.value || process.env.GOOGLE_REDIRECT_URI || 'http://localhost:8787/api/youtube/callback',
         isPrimary: true,
         name: 'Primary Project'
       });
@@ -62,7 +62,7 @@ export function getAllConfiguredProjects() {
         projects.push({
           clientId: f.clientId,
           clientSecret: f.clientSecret,
-          redirectUri: f.redirectUri || 'http://localhost:3000/api/youtube/callback',
+          redirectUri: f.redirectUri || process.env.GOOGLE_REDIRECT_URI || 'http://localhost:8787/api/youtube/callback',
           isPrimary: false,
           name: f.name || `Fallback Project ${i + 1}`
         });
@@ -73,22 +73,27 @@ export function getAllConfiguredProjects() {
   return projects;
 }
 
-export function getActiveProject(channelId = null) {
+/**
+ * @param {number|string|null} channelRowId - ID baris di tabel youtube_channels (bukan ID channel "UC...")
+ */
+export function getActiveProject(channelRowId = null) {
   const projects = getAllConfiguredProjects();
   if (projects.length === 0) return null;
+  const channelId = channelRowId;
 
-  // If a specific channelId is given, we should only consider projects that the channel has tokens for!
+  // If a specific channel is given, we should only consider projects that the channel has tokens for!
   let availableTokens = {};
   if (channelId) {
     try {
-      const channel = db.prepare('SELECT access_token, refresh_token, fallback_tokens_json FROM youtube_channels WHERE youtube_channel_id = ?').get(channelId);
+      const channel = db.prepare('SELECT access_token, refresh_token, fallback_tokens_json FROM youtube_channels WHERE id = ?').get(Number(channelId));
       if (channel) {
         const fallbacks = readJson(channel.fallback_tokens_json, {});
         // Primary project token
-        if (channel.refresh_token && projects[0]) {
-           availableTokens[projects[0].clientId] = { refresh_token: channel.refresh_token, access_token: channel.access_token };
-        }
         Object.assign(availableTokens, fallbacks);
+        const primary = projects.find((p) => p.isPrimary);
+        if (channel.refresh_token && primary) {
+          availableTokens[primary.clientId] = { refresh_token: channel.refresh_token, access_token: channel.access_token };
+        }
       }
     } catch(e) {}
   }
@@ -105,7 +110,11 @@ export function getActiveProject(channelId = null) {
     }
   }
   
-  // If all exhausted (or no tokens available), just return the primary project and hope for the best
+  // Semua kuota habis: pakai project pertama yang punya token untuk channel ini (atau primary)
+  if (channelId) {
+    const withToken = projects.find((p) => availableTokens[p.clientId]?.refresh_token);
+    if (withToken) return withToken;
+  }
   return projects[0];
 }
 
