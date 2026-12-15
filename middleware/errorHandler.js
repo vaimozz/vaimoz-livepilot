@@ -8,6 +8,8 @@ export function errorHandler(error, req, res, next) {
   if (res.headersSent) return next(error);
   
   let status = parseInt(error.status || error.code, 10);
+  // Error dari multer (ukuran/jumlah file, ekstensi ditolak) adalah kesalahan input → 400
+  if (error.name === 'MulterError' || error.isUploadRejection) status = 400;
   if (isNaN(status) || status < 100 || status > 599) {
     status = 500;
   }
@@ -22,6 +24,6 @@ export function errorHandler(error, req, res, next) {
     }
   }
 
-  logEvent('ERROR', 'Server', message);
+  logEvent(status >= 500 ? 'ERROR' : 'WARN', 'Server', message);
   res.status(status).json({ error: message });
 }

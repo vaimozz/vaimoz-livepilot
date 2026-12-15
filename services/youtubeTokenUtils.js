@@ -51,6 +51,7 @@ export function getChannelTokens(channelId) {
 
   return {
     ...tokenToUse,
+    channelRowId: row.id,
     project: activeProj
   };
 }

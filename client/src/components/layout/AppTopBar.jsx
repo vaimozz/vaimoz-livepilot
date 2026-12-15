@@ -119,6 +119,7 @@ export function AppTopBar({ now }) {
       const payload = { displayName: draftAccountName.trim() };
       if (newPassword.trim()) payload.password = newPassword;
       const result = await api.auth.updateMe(payload);
+      if (result.token) setToken(result.token);
       const nextName = result.user?.displayName || draftAccountName.trim();
       setAccountName(nextName);
       setDraftAccountName(nextName);

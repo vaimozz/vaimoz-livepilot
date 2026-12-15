@@ -15,8 +15,15 @@ backupRouter.use(requireAuth);
 const SENSITIVE_SETTINGS = new Set([
   'telegram_bot_token',
   'google_client_secret',
+  'google_fallback_projects', // berisi clientSecret setiap project
   'gemini_api_key',
+  'legacy_data_cleaned',
 ]);
+
+// Status yang hanya bermakna saat runtime tidak boleh dipulihkan apa adanya
+function importedStatus(status) {
+  return ['Aktif', 'Scheduled'].includes(status) ? 'Draft' : (status || 'Draft');
+}
 
 // ── GET /api/backup/export — Download backup JSON ────────────────────────────
 backupRouter.get('/export', asyncHandler(async (req, res) => {
@@ -93,7 +100,10 @@ backupRouter.post('/import', asyncHandler(async (req, res) => {
     return res.status(400).json({ error: 'Format backup tidak valid. Pastikan file memiliki field "version" dan "data".' });
   }
 
-  const { campaigns = [], playlists = [], settings = [], youtube_channels = [] } = backup.data;
+  const { campaigns = [], playlists = [], settings = [] } = backup.data;
+  if (![campaigns, playlists, settings].every(Array.isArray)) {
+    return res.status(400).json({ error: 'Format backup tidak valid: campaigns, playlists dan settings harus berupa array.' });
+  }
   let imported = { campaigns: 0, playlists: 0, settings: 0 };
 
   const doImport = db.transaction(() => {
@@ -103,10 +113,10 @@ backupRouter.post('/import', asyncHandler(async (req, res) => {
       const existing = db.prepare('SELECT id FROM campaigns WHERE name = ?').get(c.name);
       if (existing) {
         db.prepare('UPDATE campaigns SET mode = ?, status = ?, config_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-          .run(c.mode || 'YouTube API', c.status || 'Draft', writeJson(c.config || {}), existing.id);
+          .run(c.mode || 'YouTube API', importedStatus(c.status), writeJson(c.config || {}), existing.id);
       } else {
         db.prepare('INSERT INTO campaigns (name, mode, status, config_json) VALUES (?, ?, ?, ?)')
-          .run(c.name, c.mode || 'YouTube API', c.status || 'Draft', writeJson(c.config || {}));
+          .run(c.name, c.mode || 'YouTube API', importedStatus(c.status), writeJson(c.config || {}));
       }
       imported.campaigns++;
     }

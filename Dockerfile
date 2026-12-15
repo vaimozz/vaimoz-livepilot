@@ -6,7 +6,7 @@ RUN apt-get update \
 
 FROM base AS deps
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 
 FROM deps AS build
 COPY . .
@@ -22,7 +22,7 @@ RUN groupadd --gid 1001 nodejs \
 
 # Install production deps
 COPY package*.json ./
-RUN npm install --omit=dev
+RUN npm ci --omit=dev
 
 # Copy built frontend
 COPY --from=build /app/public/frontend ./public/frontend
@@ -41,7 +41,7 @@ COPY views ./views
 COPY .env.example ./.env.example
 
 # Ensure upload and frontend dirs exist dan set ownership
-RUN mkdir -p /app/public/uploads /app/public/frontend \
+RUN mkdir -p /app/public/uploads /app/public/frontend /app/data \
   && chown -R vaimoz:nodejs /app
 
 # Jalankan sebagai non-root user

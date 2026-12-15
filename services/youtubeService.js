@@ -37,59 +37,30 @@ export function getOAuthClient(tokens = null, projectId = null) {
     // Auto-save refreshed tokens to the database
     client.on('tokens', (newTokens) => {
       const rt = newTokens.refresh_token || tokens.refresh_token;
-      if (rt) {
-        try {
-          const primaryClientId = getSetting('google_client_id', config.googleClientId);
-          if (clientId === primaryClientId) {
-            // Update menggunakan access_token lama sebagai identifikasi fallback
-            // agar baris tetap ditemukan meski refresh_token sudah dirotasi oleh Google
-            const oldAccessToken = tokens.access_token || '';
-            const result = db.prepare(`
-              UPDATE youtube_channels 
-              SET access_token = ?, 
-                  refresh_token = ?, 
-                  expires_at = ?,
-                  updated_at = CURRENT_TIMESTAMP
-              WHERE refresh_token = ?
-            `).run(
-              newTokens.access_token || tokens.access_token || '',
-              rt,
-              newTokens.expiry_date || (Date.now() + 3600 * 1000),
-              rt
-            );
-            // Jika tidak ada baris yang ter-update (token sudah berubah),
-            // coba update menggunakan access_token lama sebagai identifikasi
-            if (result.changes === 0 && oldAccessToken) {
-              db.prepare(`
-                UPDATE youtube_channels 
-                SET access_token = ?, 
-                    refresh_token = ?, 
-                    expires_at = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE access_token = ?
-              `).run(
-                newTokens.access_token || tokens.access_token || '',
-                rt,
-                newTokens.expiry_date || (Date.now() + 3600 * 1000),
-                oldAccessToken
-              );
-            }
+      if (!rt) return;
+      const accessToken = newTokens.access_token || tokens.access_token || '';
+      const expiresAt = newTokens.expiry_date || (Date.now() + 3600 * 1000);
+      try {
+        const isPrimary = proj ? Boolean(proj.isPrimary) : true;
+        if (isPrimary) {
+          if (tokens.channelRowId) {
+            db.prepare('UPDATE youtube_channels SET access_token = ?, refresh_token = ?, expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+              .run(accessToken, rt, expiresAt, tokens.channelRowId);
           } else {
-            // Simpan fallback token ke fallback_tokens_json
-            const channel = db.prepare('SELECT id, fallback_tokens_json FROM youtube_channels WHERE youtube_channel_id = ?').get(tokens.youtube_channel_id);
-            if (channel) {
-              const fallbacks = readJson(channel.fallback_tokens_json, {});
-              fallbacks[clientId] = {
-                access_token: newTokens.access_token || tokens.access_token || '',
-                refresh_token: rt,
-                expires_at: newTokens.expiry_date || (Date.now() + 3600 * 1000)
-              };
-              db.prepare('UPDATE youtube_channels SET fallback_tokens_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(JSON.stringify(fallbacks), channel.id);
-            }
+            db.prepare('UPDATE youtube_channels SET access_token = ?, refresh_token = ?, expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE refresh_token = ?')
+              .run(accessToken, rt, expiresAt, tokens.refresh_token || rt);
           }
-        } catch (e) {
-          // ignore error if DB is locked
+        } else if (tokens.channelRowId) {
+          // Token milik project fallback disimpan di fallback_tokens_json
+          const channel = db.prepare('SELECT id, fallback_tokens_json FROM youtube_channels WHERE id = ?').get(tokens.channelRowId);
+          if (channel) {
+            const fallbacks = readJson(channel.fallback_tokens_json, {});
+            fallbacks[clientId] = { access_token: accessToken, refresh_token: rt, expires_at: expiresAt };
+            db.prepare('UPDATE youtube_channels SET fallback_tokens_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(JSON.stringify(fallbacks), channel.id);
+          }
         }
+      } catch {
+        // abaikan jika DB sedang terkunci; token akan di-refresh lagi saat dibutuhkan
       }
     });
   }

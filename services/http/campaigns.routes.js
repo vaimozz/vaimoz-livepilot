@@ -3,28 +3,18 @@ import { db, writeJson, logEvent } from '../../db/database.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { serializeCampaign, serializeStream } from '../../utils/serializers.js';
-import { startFfmpegStream, stopFfmpegStream, startSimulcastStream } from '../ffmpegRunner.js';
-import { notifyBroadcastLive, notifyStreamError } from '../telegramService.js';
+import { startFfmpegStream, startSimulcastStream, ACTIVE_STATUS_SQL } from '../ffmpegRunner.js';
+import { startYoutubeLiveCampaign } from '../youtubeLiveService.js';
+import { stopScheduledCampaign } from '../scheduler.js';
+import { pickCampaignVideo, pickCampaignThumbnail, pickCampaignTitle, hasActiveStream } from '../../utils/campaignAssets.js';
 import {
-  createYoutubeLiveBroadcast,
-  transitionBroadcastToLive,
-  pollUntilLiveAndNotify,
-  uploadBroadcastThumbnail,
-  addBroadcastToPlaylist,
-  completeBroadcast,
-} from '../youtubeLiveService.js';
-import {
-  getLiveChatId,
   startChatbot,
   stopChatbot,
   getChatbotStatus,
   sendChatMessage,
+  normalizeChatbotMode,
 } from '../youtubeChatService.js';
-import {
-  startStreamMonitoring,
-  stopStreamMonitoring,
-  getLiveStreamStats,
-} from '../youtubeAnalyticsService.js';
+import { getLiveStreamStats } from '../youtubeAnalyticsService.js';
 import { stopActiveCampaignStream } from '../streamManager.js';
 
 export const campaignsRouter = Router();
@@ -78,6 +68,8 @@ campaignsRouter.patch('/:id', asyncHandler(async (req, res) => {
   const config = req.body.config || JSON.parse(current.config_json || '{}');
   db.prepare('UPDATE campaigns SET name = ?, mode = ?, status = ?, config_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
     .run(name, mode, status, writeJson(config), id);
+  // Jika kampanye tidak lagi berstatus Scheduled, job cron lama harus dimatikan
+  if (status !== 'Scheduled' && status !== 'Aktif') stopScheduledCampaign(id);
   res.json({ campaign: serializeCampaign(db.prepare('SELECT * FROM campaigns WHERE id = ?').get(id)) });
 }));
 
@@ -91,6 +83,7 @@ campaignsRouter.delete('/:id', asyncHandler(async (req, res) => {
   } catch (e) {
     logEvent('WARN', 'Kampanye', `Gagal menghentikan stream sebelum hapus kampanye #${id}: ${e.message}`);
   }
+  stopScheduledCampaign(id);
   db.prepare('DELETE FROM campaigns WHERE id = ?').run(id);
   res.json({ ok: true });
 }));
@@ -103,64 +96,58 @@ campaignsRouter.post('/:id/start', asyncHandler(async (req, res) => {
   const id = Number(req.params.id);
   const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(id);
   if (!campaign) return res.status(404).json({ error: 'Kampanye tidak ditemukan.' });
+  if (hasActiveStream(id)) return res.status(409).json({ error: 'Kampanye ini sudah live. Hentikan dulu sebelum memulai lagi.' });
 
   let cfg = {};
   try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
 
-  // Resolve RTMP URL — dari request body dulu, fallback ke config campaign
-  const rtmpUrl   = String(req.body.rtmpUrl   || cfg.rtmpUrl   || '').trim();
-  const streamKey = String(req.body.streamKey || cfg.streamKey || '').trim();
+  let rtmpUrl   = String(req.body.rtmpUrl   || cfg.rtmpUrl   || '').trim();
+  let streamKey = String(req.body.streamKey || cfg.streamKey || '').trim();
+
+  // Facebook Live via Graph API: buat live video dan pakai RTMPS dinamis dari Facebook
+  let facebookLive = null;
+  if (cfg.facebookPageId) {
+    const pageRow = db.prepare('SELECT access_token FROM facebook_pages WHERE page_id = ?').get(String(cfg.facebookPageId));
+    if (!pageRow) return res.status(400).json({ error: 'Halaman Facebook pada kampanye ini belum tersambung di Pengaturan.' });
+    const { createFacebookLiveVideo } = await import('../facebookLiveService.js');
+    facebookLive = await createFacebookLiveVideo({
+      pageId: String(cfg.facebookPageId),
+      pageAccessToken: pageRow.access_token,
+      title: pickCampaignTitle(cfg.liveTitles, campaign.name),
+      description: cfg.description || '',
+    });
+    rtmpUrl = facebookLive.secureStreamUrl || facebookLive.streamUrl;
+    streamKey = '';
+  }
+
   if (!rtmpUrl) {
     return res.status(400).json({ error: 'RTMP URL tidak ditemukan. Isi RTMP URL di form kampanye dan simpan draft dulu.' });
   }
 
-  // ── Pilih VIDEO acak dari videoAssetIds ─────────────────────────────────
-  const videoIds = Array.isArray(cfg.videoAssetIds) ? cfg.videoAssetIds.map(Number).filter(Boolean) : [];
-  let chosenVideo = null;
+  const chosenVideo = pickCampaignVideo(cfg);
+  const chosenThumbnail = cfg.thumbnailMode === 'Tanpa thumbnail' ? null : pickCampaignThumbnail(cfg);
+  const chosenTitle = pickCampaignTitle(cfg.liveTitles, campaign.name);
 
-  if (videoIds.length > 0) {
-    const pl = videoIds.map(() => '?').join(', ');
-    const candidates = db.prepare(`SELECT * FROM assets WHERE id IN (${pl}) AND type = 'Video'`).all(...videoIds);
-    if (candidates.length > 0) chosenVideo = candidates[Math.floor(Math.random() * candidates.length)];
-  }
-  if (!chosenVideo) {
-    chosenVideo = db.prepare("SELECT * FROM assets WHERE type = 'Video' ORDER BY RANDOM() LIMIT 1").get();
-  }
-  if (!chosenVideo)  return res.status(400).json({ error: 'Tidak ada video di Pustaka Aset. Upload video sebelum live.' });
-  if (!chosenVideo.path) return res.status(400).json({ error: `Path file tidak ditemukan untuk: ${chosenVideo.name}` });
-
-  // ── Pilih THUMBNAIL acak dari thumbnailAssetIds ──────────────────────────
-  const thumbIds = Array.isArray(cfg.thumbnailAssetIds) ? cfg.thumbnailAssetIds.map(Number).filter(Boolean) : [];
-  let chosenThumbnail = null;
-
-  if (thumbIds.length > 0) {
-    const pl = thumbIds.map(() => '?').join(', ');
-    const thumbs = db.prepare(`SELECT * FROM assets WHERE id IN (${pl})`).all(...thumbIds);
-    if (thumbs.length > 0) chosenThumbnail = thumbs[Math.floor(Math.random() * thumbs.length)];
-  }
-  if (!chosenThumbnail && cfg.thumbnailMode !== 'Tanpa thumbnail') {
-    // BUG FIX: Do not pick random thumbnail from all images if user forgot to select one
-    chosenThumbnail = null;
-  }
-
-  // ── Pilih JUDUL acak dari liveTitles ─────────────────────────────────────
-  const titles = String(cfg.liveTitles || '').split('\n').map((t) => t.trim()).filter(Boolean);
-  const chosenTitle = titles.length > 0 ? titles[Math.floor(Math.random() * titles.length)] : campaign.name;
-
-  // ── Update campaign status → Aktif ───────────────────────────────────────
-  db.prepare('UPDATE campaigns SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Aktif', id);
-
-  // ── Jalankan FFmpeg ────────────────────────────────────────────────────── 
   const encoder  = cfg.encoder  || {};
-  const platform = cfg.platform || 'Manual RTMP';
+  const platform = facebookLive ? 'Facebook Live' : (cfg.platform || 'Manual RTMP');
+  const durationMinutes = Number(req.body.durationMinutes) > 0 ? Number(req.body.durationMinutes) : undefined;
 
-  const started = startFfmpegStream({ campaignId: id, platform, inputPath: chosenVideo.path, rtmpUrl, streamKey, encoder });
-
-  // ── Simpan pilihan aset ke row stream ────────────────────────────────────
+  let started;
   try {
-    db.prepare('UPDATE streams SET chosen_video_id = ?, chosen_thumbnail_id = ?, chosen_title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .run(chosenVideo.id ?? null, chosenThumbnail?.id ?? null, chosenTitle, started.streamId);
-  } catch { /* kolom mungkin belum ada — migrasi berjalan di initDatabase */ }
+    started = startFfmpegStream({ campaignId: id, platform, inputPath: chosenVideo.path, rtmpUrl, streamKey, encoder, durationMinutes });
+  } catch (err) {
+    if (facebookLive) {
+      const pageRow = db.prepare('SELECT access_token FROM facebook_pages WHERE page_id = ?').get(String(cfg.facebookPageId));
+      const { endFacebookLiveVideo } = await import('../facebookLiveService.js');
+      await endFacebookLiveVideo(facebookLive.liveVideoId, pageRow?.access_token).catch(() => {});
+    }
+    throw err;
+  }
+
+  // Status 'Aktif' baru diset setelah FFmpeg benar-benar berhasil dijalankan
+  db.prepare('UPDATE campaigns SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Aktif', id);
+  db.prepare('UPDATE streams SET chosen_video_id = ?, chosen_thumbnail_id = ?, chosen_title = ?, facebook_live_video_id = ?, facebook_watch_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+    .run(chosenVideo.id ?? null, chosenThumbnail?.id ?? null, chosenTitle, facebookLive?.liveVideoId ?? null, facebookLive?.permalinkUrl ?? null, started.streamId);
 
   logEvent('INFO', 'Kampanye', `Campaign #${id} "${campaign.name}" dimulai. Video: ${chosenVideo.name}, Thumbnail: ${chosenThumbnail?.name || 'none'}, Judul: ${chosenTitle}`);
 
@@ -168,9 +155,10 @@ campaignsRouter.post('/:id/start', asyncHandler(async (req, res) => {
     ok: true,
     streamId: started.streamId,
     pid: started.pid,
-    chosenVideo:     { id: chosenVideo.id, name: chosenVideo.name, path: chosenVideo.path },
+    chosenVideo:     { id: chosenVideo.id, name: chosenVideo.name },
     chosenThumbnail: chosenThumbnail ? { id: chosenThumbnail.id, name: chosenThumbnail.name } : null,
     chosenTitle,
+    facebookWatchUrl: facebookLive?.permalinkUrl ?? null,
   });
 }));
 
@@ -182,248 +170,47 @@ campaignsRouter.post('/:id/start-youtube-live', asyncHandler(async (req, res) =>
   const id = Number(req.params.id);
   const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(id);
   if (!campaign) return res.status(404).json({ error: 'Kampanye tidak ditemukan.' });
+  if (hasActiveStream(id)) return res.status(409).json({ error: 'Kampanye ini sudah live. Hentikan dulu sebelum memulai lagi.' });
 
   let cfg = {};
   try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
 
-  // Validate YouTube channel
-  const youtubeChannelId = cfg.youtubeChannelId || cfg.channelId || req.body.youtubeChannelId;
-  if (!youtubeChannelId) {
-    return res.status(400).json({ error: 'YouTube channel belum dipilih. Pilih channel di form kampanye.' });
-  }
-
-  // ── Pilih VIDEO acak dari videoAssetIds ─────────────────────────────────
-  const videoIds = Array.isArray(cfg.videoAssetIds) ? cfg.videoAssetIds.map(Number).filter(Boolean) : [];
-  let chosenVideo = null;
-
-  if (videoIds.length > 0) {
-    const pl = videoIds.map(() => '?').join(', ');
-    const candidates = db.prepare(`SELECT * FROM assets WHERE id IN (${pl}) AND type = 'Video'`).all(...videoIds);
-    if (candidates.length > 0) chosenVideo = candidates[Math.floor(Math.random() * candidates.length)];
-  }
-  if (!chosenVideo) {
-    chosenVideo = db.prepare("SELECT * FROM assets WHERE type = 'Video' ORDER BY RANDOM() LIMIT 1").get();
-  }
-  if (!chosenVideo) return res.status(400).json({ error: 'Tidak ada video di Pustaka Aset. Upload video sebelum live.' });
-  if (!chosenVideo.path) return res.status(400).json({ error: `Path file tidak ditemukan untuk: ${chosenVideo.name}` });
-
-  // ── Pilih THUMBNAIL acak dari thumbnailAssetIds ──────────────────────────
-  const thumbIds = Array.isArray(cfg.thumbnailAssetIds) ? cfg.thumbnailAssetIds.map(Number).filter(Boolean) : [];
-  let chosenThumbnail = null;
-
-  if (thumbIds.length > 0) {
-    const pl = thumbIds.map(() => '?').join(', ');
-    const thumbs = db.prepare(`SELECT * FROM assets WHERE id IN (${pl})`).all(...thumbIds);
-    if (thumbs.length > 0) chosenThumbnail = thumbs[Math.floor(Math.random() * thumbs.length)];
-  }
-  const thumbnailMode = cfg.thumbnailMode || cfg.youtubeThumbnailMode || 'Rotasi otomatis';
-  if (!chosenThumbnail && thumbnailMode !== 'Tanpa thumbnail' && thumbnailMode !== 'Auto Generate via Gemini AI') {
-    // BUG FIX: Do not pick random thumbnail from all images if user forgot to select one
-    chosenThumbnail = null;
-  }
-
-  // ── Pilih JUDUL acak dari liveTitles ─────────────────────────────────────
-  const titles = String(cfg.youtubeLiveTitles || cfg.liveTitles || '').split('\n').map((t) => t.trim()).filter(Boolean);
-  const chosenTitle = titles.length > 0 ? titles[Math.floor(Math.random() * titles.length)] : campaign.name;
-
-  // ── Auto Generate Gemini Thumbnail (jika dipilih) ──────────────────────────
-  if (thumbnailMode === 'Auto Generate via Gemini AI') {
-    try {
-      const { generateGeminiThumbnail } = await import('../geminiService.js');
-      const thumbData = await generateGeminiThumbnail(chosenTitle, cfg.youtubeDescription || cfg.description, cfg.youtubeTags || cfg.tags);
-      chosenThumbnail = { id: null, name: thumbData.name, path: thumbData.path };
-    } catch (err) {
-      logEvent('WARN', 'YouTube Live', `Gagal auto-generate thumbnail Gemini: ${err.message}`);
-      if (!chosenThumbnail) {
-        chosenThumbnail = null;
-      }
-    }
-  }
-
-  // ── Create YouTube broadcast & stream ────────────────────────────────────
-  logEvent('INFO', 'YouTube Live', `Creating YouTube broadcast for campaign #${id}: ${chosenTitle}`);
-
-  const privacySetting = cfg.youtubePrivacy || cfg.privacy || 'Publik';
-  const autoStopSetting = cfg.youtubeAutoStopEnabled ?? cfg.autoStopEnabled ?? true;
-
-  const broadcastData = await createYoutubeLiveBroadcast({
-    channelId: youtubeChannelId,
-    title: chosenTitle,
-    description: cfg.youtubeDescription || cfg.description || '',
-    categoryId: cfg.categoryId || cfg.youtubeCategoryId || '10',
-    tags: cfg.youtubeTags || cfg.tags || '',
-    privacyStatus: privacySetting.toLowerCase() === 'publik' ? 'public' : 
-                   privacySetting.toLowerCase() === 'tidak publik' ? 'unlisted' : 'private',
-    scheduledStartTime: req.body.scheduledStartTime || null,
-    enableAutoStart: true,
-    enableAutoStop: autoStopSetting !== false,
-    recordFromStart: true,
-    frameRate: (() => {
-      let fps = String(cfg.encoder?.frameRate || cfg.encoder?.fps || 'variable').toLowerCase();
-      if (fps.includes('ikut') || fps.includes('sumber')) return 'variable';
-      if (fps.includes('60') || fps.includes('50')) return '60fps';
-      if (fps.includes('30') || fps.includes('25') || fps.includes('24')) return '30fps';
-      return 'variable';
-    })(),
-    resolution: (() => {
-      let res = String(cfg.encoder?.resolution || 'variable').toLowerCase();
-      if (res.includes('ikut') || res.includes('sumber')) return 'variable';
-      if (res.includes('2160') || res.includes('4k')) return '2160p';
-      if (res.includes('1440') || res.includes('2k')) return '1440p';
-      if (res.includes('1080')) return '1080p';
-      if (res.includes('720')) return '720p';
-      if (res.includes('480')) return '480p';
-      if (res.includes('360')) return '360p';
-      if (res.includes('240')) return '240p';
-      return 'variable';
-    })(),
-  });
-
-  const { broadcast, stream, rtmpUrl, streamKey, broadcastId, streamId, watchUrl } = broadcastData;
-
-  logEvent('INFO', 'YouTube Live', `Broadcast created: ${broadcastId}, Watch: ${watchUrl}`);
-
-  // ── Upload thumbnail (if available) ──────────────────────────────────────
-  if (chosenThumbnail?.path) {
-    try {
-      await uploadBroadcastThumbnail(youtubeChannelId, broadcastId, chosenThumbnail.path);
-    } catch (error) {
-      logEvent('WARN', 'YouTube Live', `Failed to upload thumbnail: ${error.message}`);
-    }
-  }
-
-  // ── Add to playlist (if configured) ──────────────────────────────────────
-  const playlistId = cfg.youtubePlaylistId || cfg.playlist?.id;
-  if (playlistId) {
-    try {
-      await addBroadcastToPlaylist(youtubeChannelId, broadcastId, playlistId);
-    } catch (error) {
-      logEvent('WARN', 'YouTube Live', `Failed to add to playlist: ${error.message}`);
-    }
-  }
-
-  // ── Update campaign status → Aktif ───────────────────────────────────────
-  db.prepare('UPDATE campaigns SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Aktif', id);
-
-  // ── Start FFmpeg stream ──────────────────────────────────────────────────
-  // BUG-001 FIX: Kalkulasi durationMinutes dari config dan kirim ke FFmpeg
-  const encoder = cfg.encoder || {};
-  const autoStopSetting2 = cfg.youtubeAutoStopEnabled ?? cfg.autoStopEnabled ?? true;
-  let durationMinutes = 0; // 0 = non-stop
-  if (autoStopSetting2) {
+  // Durasi auto-stop dari form kampanye (0 = non-stop)
+  const autoStop = cfg.youtubeAutoStopEnabled ?? cfg.autoStopEnabled ?? true;
+  let durationMinutes = 0;
+  if (autoStop) {
     const dmode = cfg.durationMode || cfg.youtubeDurationMode || 'Tetap (Pilih Durasi Jam)';
     if (dmode === 'Tetap (Pilih Durasi Jam)') {
-      durationMinutes = (parseInt(cfg.stopTime || cfg.youtubeStopTime || '0') || 0) * 60;
+      durationMinutes = Math.round((parseFloat(cfg.stopTime || cfg.youtubeStopTime || '0') || 0) * 60);
     } else if (dmode === 'Acak (Random Range)') {
-      const minH = parseFloat(cfg.randomStopMin || '1') || 1;
-      const maxH = parseFloat(cfg.randomStopMax || '3') || 3;
-      durationMinutes = Math.floor(Math.random() * (maxH - minH + 1) + minH) * 60;
+      let minH = parseFloat(cfg.randomStopMin || '1') || 1;
+      let maxH = parseFloat(cfg.randomStopMax || '3') || 3;
+      if (maxH < minH) [minH, maxH] = [maxH, minH];
+      durationMinutes = Math.round((minH + Math.random() * (maxH - minH)) * 60);
     } else {
-      durationMinutes = parseInt(cfg.repeatLiveDuration || '60') || 60;
+      durationMinutes = parseInt(cfg.repeatLiveDuration || '60', 10) || 60;
     }
   }
-  const started = startFfmpegStream({
-    campaignId: id,
-    platform: 'YouTube API',
-    inputPath: chosenVideo.path,
-    rtmpUrl,
-    streamKey,
-    encoder,
+
+  // Logika yang sama dengan scheduler (satu sumber kebenaran)
+  const result = await startYoutubeLiveCampaign(id, {
     durationMinutes: durationMinutes > 0 ? durationMinutes : undefined,
+    channelIdOverride: req.body.youtubeChannelId,
+    scheduledStartTime: req.body.scheduledStartTime || null,
   });
-
-  // ── Save stream info with YouTube broadcast data ─────────────────────────
-  db.prepare(`
-    UPDATE streams SET 
-      chosen_video_id = ?, 
-      chosen_thumbnail_id = ?, 
-      chosen_title = ?,
-      youtube_broadcast_id = ?,
-      youtube_stream_id = ?,
-      youtube_watch_url = ?,
-      updated_at = CURRENT_TIMESTAMP 
-    WHERE id = ?
-  `).run(
-    chosenVideo.id ?? null,
-    chosenThumbnail?.id ?? null,
-    chosenTitle,
-    broadcastId,
-    streamId,
-    watchUrl,
-    started.streamId
-  );
-
-  // ── Get live chat ID and save ────────────────────────────────────────────
-  let liveChatId = null;
-  try {
-    liveChatId = await getLiveChatId(youtubeChannelId, broadcastId);
-    if (liveChatId) {
-      db.prepare(`
-        UPDATE streams 
-        SET youtube_live_chat_id = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(liveChatId, started.streamId);
-      
-      logEvent('INFO', 'YouTube Live', `Live chat ID saved: ${liveChatId}`);
-    }
-  } catch (error) {
-    logEvent('WARN', 'YouTube Live', `Failed to get live chat ID: ${error.message}`);
-  }
-
-  // ── Start analytics monitoring ───────────────────────────────────────────
-  try {
-    startStreamMonitoring(started.streamId, {
-      channelId: youtubeChannelId,
-      broadcastId,
-      youtubeStreamId: streamId,
-      intervalSeconds: 30, // Update every 30 seconds
-    });
-    logEvent('INFO', 'YouTube Analytics', `Started monitoring stream #${started.streamId}`);
-  } catch (error) {
-    logEvent('WARN', 'YouTube Analytics', `Failed to start monitoring: ${error.message}`);
-  }
-
-  // ── Start chatbot if enabled ─────────────────────────────────────────────
-  if (cfg.chatbot?.enabled && liveChatId) {
-    try {
-      const chatbotMessages = cfg.chatbot.messages || [];
-      const chatbotInterval = parseInt(cfg.chatbot.interval || '10');
-      const chatbotMode = cfg.chatbot.mode || 'sequential';
-
-      startChatbot(started.streamId, {
-        channelId: youtubeChannelId,
-        liveChatId,
-        messages: chatbotMessages,
-        intervalMinutes: chatbotInterval,
-        mode: chatbotMode === 'Pesan terjadwal (Jam tertentu)' ? chatbotMode : (chatbotMode === 'Pesan berkala' ? 'sequential' : 'random'),
-      });
-
-      logEvent('INFO', 'YouTube Chatbot', `Started chatbot for stream #${started.streamId}`);
-    } catch (error) {
-      logEvent('WARN', 'YouTube Chatbot', `Failed to start chatbot: ${error.message}`);
-    }
-  }
-
-  // ── Pantau status broadcast hingga LIVE (enableAutoStart mode) ────────────
-  // enableAutoStart=true means YouTube transitions the broadcast automatically
-  // when it detects the RTMP stream. We just poll until it's live, then notify.
-  pollUntilLiveAndNotify(youtubeChannelId, broadcastId, campaign.name, `https://www.youtube.com/watch?v=${broadcastId}`, chosenTitle, 12, 15);
-
-  logEvent('INFO', 'Kampanye', `Campaign #${id} "${campaign.name}" started with YouTube Live. Video: ${chosenVideo.name}, Broadcast: ${broadcastId}`);
 
   res.status(201).json({
     ok: true,
-    streamId: started.streamId,
-    pid: started.pid,
-    chosenVideo: { id: chosenVideo.id, name: chosenVideo.name, path: chosenVideo.path },
-    chosenThumbnail: chosenThumbnail ? { id: chosenThumbnail.id, name: chosenThumbnail.name } : null,
-    chosenTitle,
+    streamId: result.streamId,
+    pid: result.pid,
+    chosenVideo: result.chosenVideo,
+    chosenThumbnail: result.chosenThumbnail,
+    chosenTitle: result.chosenTitle,
     youtube: {
-      broadcastId,
-      streamId,
-      watchUrl,
-      rtmpUrl: rtmpUrl.substring(0, 30) + '...', // Hide full RTMP URL
+      broadcastId: result.broadcastId,
+      streamId: result.youtubeStreamId,
+      watchUrl: result.watchUrl,
+      liveChatId: result.liveChatId,
     },
   });
 }));
@@ -447,30 +234,16 @@ campaignsRouter.post('/:id/start-simulcast', asyncHandler(async (req, res) => {
 
   // Validasi setiap target
   for (const t of targets) {
-    if (!t.rtmpUrl) return res.status(400).json({ error: `Target "${t.name || '?'}" tidak memiliki RTMP URL.` });
+    if (!t || !t.rtmpUrl) return res.status(400).json({ error: `Target "${t?.name || '?'}" tidak memiliki RTMP URL.` });
   }
+  if (hasActiveStream(id)) return res.status(409).json({ error: 'Kampanye ini sudah live. Hentikan dulu sebelum memulai lagi.' });
 
   let cfg = {};
   try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
 
-  // Pilih video acak
-  const videoIds = Array.isArray(cfg.videoAssetIds) ? cfg.videoAssetIds.map(Number).filter(Boolean) : [];
-  let chosenVideo = null;
-  if (videoIds.length > 0) {
-    const pl = videoIds.map(() => '?').join(', ');
-    const candidates = db.prepare(`SELECT * FROM assets WHERE id IN (${pl}) AND type = 'Video'`).all(...videoIds);
-    if (candidates.length > 0) chosenVideo = candidates[Math.floor(Math.random() * candidates.length)];
-  }
-  if (!chosenVideo) {
-    chosenVideo = db.prepare("SELECT * FROM assets WHERE type = 'Video' ORDER BY RANDOM() LIMIT 1").get();
-  }
-  if (!chosenVideo) return res.status(400).json({ error: 'Tidak ada video di Pustaka Aset. Upload video sebelum live.' });
-  if (!chosenVideo.path) return res.status(400).json({ error: `Path file tidak ditemukan untuk: ${chosenVideo.name}` });
-
+  const chosenVideo = pickCampaignVideo(cfg);
   const encoder = cfg.encoder || {};
-  const durationMinutes = req.body.durationMinutes || undefined;
-
-  db.prepare('UPDATE campaigns SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Aktif', id);
+  const durationMinutes = Number(req.body.durationMinutes) > 0 ? Number(req.body.durationMinutes) : undefined;
 
   const started = startSimulcastStream({
     campaignId: id,
@@ -480,6 +253,7 @@ campaignsRouter.post('/:id/start-simulcast', asyncHandler(async (req, res) => {
     encoder,
     durationMinutes,
   });
+  db.prepare('UPDATE campaigns SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Aktif', id);
 
   logEvent('INFO', 'Kampanye', `Campaign #${id} simulcast dimulai ke ${targets.length} platform. Stream #${started.streamId}`);
 
@@ -488,7 +262,7 @@ campaignsRouter.post('/:id/start-simulcast', asyncHandler(async (req, res) => {
     streamId: started.streamId,
     pid: started.pid,
     chosenVideo: { id: chosenVideo.id, name: chosenVideo.name },
-    targets: targets.map((t) => ({ name: t.name, rtmpUrl: String(t.rtmpUrl).slice(0, 30) + '...' })),
+    targets: targets.map((t) => ({ name: t.name })),
   });
 }));
 
@@ -545,7 +319,7 @@ campaignsRouter.post('/:id/chatbot/start', asyncHandler(async (req, res) => {
 
   // Find active stream
   const activeStream = db.prepare(
-    "SELECT * FROM streams WHERE campaign_id = ? AND status IN ('Online','Starting') ORDER BY created_at DESC LIMIT 1"
+    `SELECT * FROM streams WHERE campaign_id = ? AND status IN (${ACTIVE_STATUS_SQL}) ORDER BY created_at DESC LIMIT 1`
   ).get(id);
 
   if (!activeStream) {
@@ -560,15 +334,18 @@ campaignsRouter.post('/:id/chatbot/start', asyncHandler(async (req, res) => {
   let cfg = {};
   try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
 
-  const youtubeChannelId = cfg.youtubeChannelId;
+  const youtubeChannelId = cfg.youtubeChannelId || cfg.channelId;
   if (!youtubeChannelId) {
     return res.status(400).json({ error: 'YouTube channel tidak ditemukan di config kampanye.' });
   }
 
   // Start chatbot
   const chatbotMessages = req.body.messages || cfg.chatbot?.messages || [];
-  const chatbotInterval = parseInt(req.body.intervalMinutes || cfg.chatbot?.interval || '10');
-  const chatbotMode = req.body.mode || cfg.chatbot?.mode || 'sequential';
+  const chatbotInterval = parseInt(req.body.intervalMinutes || cfg.chatbot?.interval || '10', 10);
+  const chatbotMode = req.body.mode || cfg.chatbot?.mode || 'Pesan berkala';
+  if (!Number.isFinite(chatbotInterval) || chatbotInterval < 1 || chatbotInterval > 1440) {
+    return res.status(400).json({ error: 'Interval chatbot harus antara 1 dan 1440 menit.' });
+  }
 
   if (chatbotMessages.length === 0) {
     return res.status(400).json({ error: 'Tidak ada pesan chatbot. Tambahkan pesan di config kampanye.' });
@@ -579,7 +356,8 @@ campaignsRouter.post('/:id/chatbot/start', asyncHandler(async (req, res) => {
     liveChatId: activeStream.youtube_live_chat_id,
     messages: chatbotMessages,
     intervalMinutes: chatbotInterval,
-    mode: chatbotMode === 'Pesan terjadwal (Jam tertentu)' ? chatbotMode : (chatbotMode === 'Pesan berkala' ? 'sequential' : 'random'),
+    mode: normalizeChatbotMode(chatbotMode),
+    timezone: campaign.recurring_timezone || 'Asia/Jakarta',
   });
 
   if (!started) {
@@ -609,7 +387,7 @@ campaignsRouter.post('/:id/chatbot/stop', asyncHandler(async (req, res) => {
 
   // Find active stream
   const activeStream = db.prepare(
-    "SELECT * FROM streams WHERE campaign_id = ? AND status IN ('Online','Starting') ORDER BY created_at DESC LIMIT 1"
+    `SELECT * FROM streams WHERE campaign_id = ? AND status IN (${ACTIVE_STATUS_SQL}) ORDER BY created_at DESC LIMIT 1`
   ).get(id);
 
   if (!activeStream) {
@@ -636,7 +414,7 @@ campaignsRouter.get('/:id/chatbot/status', asyncHandler(async (req, res) => {
 
   // Find active stream
   const activeStream = db.prepare(
-    "SELECT * FROM streams WHERE campaign_id = ? AND status IN ('Online','Starting') ORDER BY created_at DESC LIMIT 1"
+    `SELECT * FROM streams WHERE campaign_id = ? AND status IN (${ACTIVE_STATUS_SQL}) ORDER BY created_at DESC LIMIT 1`
   ).get(id);
 
   if (!activeStream) {
@@ -679,7 +457,7 @@ campaignsRouter.post('/:id/chatbot/send', asyncHandler(async (req, res) => {
 
   // Find active stream
   const activeStream = db.prepare(
-    "SELECT * FROM streams WHERE campaign_id = ? AND status IN ('Online','Starting') ORDER BY created_at DESC LIMIT 1"
+    `SELECT * FROM streams WHERE campaign_id = ? AND status IN (${ACTIVE_STATUS_SQL}) ORDER BY created_at DESC LIMIT 1`
   ).get(id);
 
   if (!activeStream) {
@@ -694,7 +472,7 @@ campaignsRouter.post('/:id/chatbot/send', asyncHandler(async (req, res) => {
   let cfg = {};
   try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
 
-  const youtubeChannelId = cfg.youtubeChannelId;
+  const youtubeChannelId = cfg.youtubeChannelId || cfg.channelId;
   if (!youtubeChannelId) {
     return res.status(400).json({ error: 'YouTube channel tidak ditemukan.' });
   }
@@ -721,7 +499,7 @@ campaignsRouter.get('/:id/analytics', asyncHandler(async (req, res) => {
 
   // Find active stream
   const activeStream = db.prepare(
-    "SELECT * FROM streams WHERE campaign_id = ? AND status IN ('Online','Starting') ORDER BY created_at DESC LIMIT 1"
+    `SELECT * FROM streams WHERE campaign_id = ? AND status IN (${ACTIVE_STATUS_SQL}) ORDER BY created_at DESC LIMIT 1`
   ).get(id);
 
   if (!activeStream) {
@@ -746,7 +524,7 @@ campaignsRouter.get('/:id/analytics', asyncHandler(async (req, res) => {
   let cfg = {};
   try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
 
-  const youtubeChannelId = cfg.youtubeChannelId;
+  const youtubeChannelId = cfg.youtubeChannelId || cfg.channelId;
   if (!youtubeChannelId) {
     return res.status(400).json({ error: 'YouTube channel tidak ditemukan.' });
   }

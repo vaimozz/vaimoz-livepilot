@@ -24,56 +24,51 @@ import { apikeysRouter } from './services/http/apikeys.routes.js';
 import { facebookRouter } from './services/http/facebook.routes.js';
 import { loadScheduledCampaigns, setupAutoCleanup } from './services/scheduler.js';
 import { errorHandler, notFound } from './middleware/errorHandler.js';
+import { spawnSync } from 'node:child_process';
 
-// Simple in-memory rate limiter untuk endpoint login (tanpa dependensi eksternal)
-const loginAttempts = new Map();
-function loginRateLimiter(req, res, next) {
-  const ip = req.ip || req.connection.remoteAddress || 'unknown';
-  const now = Date.now();
-  const windowMs = 15 * 60 * 1000; // 15 menit
-  const maxAttempts = 20;
-  const entry = loginAttempts.get(ip) || { count: 0, resetAt: now + windowMs };
-  if (now > entry.resetAt) {
-    entry.count = 0;
-    entry.resetAt = now + windowMs;
+function verifyFfmpegBinary() {
+  const check = spawnSync(config.ffmpegPath, ['-version'], { stdio: 'ignore' });
+  if (check.error || check.status !== 0) {
+    const msg = `FFmpeg tidak bisa dijalankan dari "${config.ffmpegPath}" (${check.error?.code || `exit ${check.status}`}). Live streaming akan gagal sampai FFMPEG_PATH diperbaiki.`;
+    console.error(`[FFmpeg] ${msg}`);
+    logEvent('ERROR', 'Server', msg);
   }
-  entry.count++;
-  loginAttempts.set(ip, entry);
-  if (entry.count > maxAttempts) {
-    return res.status(429).json({ error: 'Terlalu banyak percobaan login. Coba lagi dalam 15 menit.' });
-  }
-  next();
 }
-// Bersihkan entry lama setiap 30 menit agar tidak memory leak
-setInterval(() => {
-  const now = Date.now();
-  for (const [ip, entry] of loginAttempts.entries()) {
-    if (now > entry.resetAt) loginAttempts.delete(ip);
-  }
-}, 30 * 60 * 1000);
 
 initDatabase();
+function isFfmpegProcess(pid) {
+  // Setelah reboot PID bisa dipakai proses lain: pastikan benar-benar ffmpeg sebelum dibunuh.
+  try {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    return cmdline.split('\0')[0].toLowerCase().includes('ffmpeg');
+  } catch {
+    return false; // non-Linux atau proses sudah tidak ada
+  }
+}
+
 try {
-  // Kill orphaned FFmpeg processes to prevent zombie streams
-  const activeStreams = db.prepare(`SELECT id, pid FROM streams WHERE status IN ('Online', 'Starting')`).all();
+  const activeStreams = db.prepare(`SELECT id, pid FROM streams WHERE status IN ('Online', 'Starting', 'Reconnecting', 'Stopping')`).all();
   for (const stream of activeStreams) {
-    if (stream.pid) {
+    if (stream.pid && isFfmpegProcess(stream.pid)) {
       try {
         process.kill(stream.pid, 'SIGTERM');
         logEvent('INFO', 'Server', `Menghentikan stream yatim (orphan) PID ${stream.pid} saat startup.`);
-      } catch (e) {
-        // Process might already be dead
-      }
+      } catch { /* proses sudah mati */ }
     }
   }
 
-  const result = db.prepare(`UPDATE streams SET status = 'Error', stopped_at = CURRENT_TIMESTAMP WHERE status IN ('Online', 'Starting')`).run();
-  
-  // Restore campaign statuses so scheduled campaigns survive restarts
-  const campResult = db.prepare(`UPDATE campaigns SET status = 'Scheduled' WHERE recurring_enabled = 1 AND recurring_type != 'once' AND status NOT IN ('Paused', 'Completed')`).run();
-  
-  if (result.changes > 0 || campResult.changes > 0) {
-    logEvent('INFO', 'Server', `Memperbaiki ${result.changes} stream yatim dan merestore ${campResult.changes} kampanye ke status Scheduled saat startup.`);
+  const result = db.prepare(`UPDATE streams SET status = 'Error', stopped_at = ? WHERE status IN ('Online', 'Starting', 'Reconnecting', 'Stopping')`).run(new Date().toISOString());
+
+  // Hanya kampanye berulang yang sedang LIVE saat server mati yang dikembalikan ke jadwal.
+  // Kampanye yang sengaja di-unschedule (Draft) tidak boleh hidup lagi setelah restart.
+  const campResult = db.prepare(`UPDATE campaigns SET status = 'Scheduled' WHERE status = 'Aktif' AND recurring_enabled = 1 AND recurring_type != 'once'`).run();
+  const campDraft = db.prepare(`UPDATE campaigns SET status = 'Draft' WHERE status = 'Aktif'`).run();
+
+  // Job produksi yang terputus karena restart tidak akan pernah selesai
+  db.prepare(`UPDATE production_jobs SET status = 'Gagal', error_message = 'Terhenti karena server restart', updated_at = CURRENT_TIMESTAMP WHERE status IN ('Memproses', 'Menunggu')`).run();
+
+  if (result.changes > 0 || campResult.changes > 0 || campDraft.changes > 0) {
+    logEvent('INFO', 'Server', `Memperbaiki ${result.changes} stream yatim, merestore ${campResult.changes} kampanye ke Scheduled dan ${campDraft.changes} ke Draft saat startup.`);
   }
 } catch (e) {
   console.error("Gagal membersihkan orphan streams:", e);
@@ -82,13 +77,36 @@ fs.mkdirSync(config.uploadDir, { recursive: true });
 
 const app = express();
 
+// Aplikasi berjalan di belakang Nginx: pakai IP klien asli dari X-Forwarded-For (1 hop).
+app.set('trust proxy', 1);
+
 app.use(cors({ origin: config.clientOrigin, credentials: true }));
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true }));
-app.use('/uploads', express.static(config.uploadDir));
-app.use('/public', express.static(path.resolve(process.cwd(), 'public')));
 
-app.use('/api/auth/login', loginRateLimiter);
+// File upload dilayani dari origin yang sama dengan dashboard. Hanya tipe media yang boleh
+// tampil inline; semua tipe lain dipaksa download agar tidak bisa dipakai untuk XSS.
+const INLINE_MEDIA_EXT = new Set([
+  '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v', '.ts',
+  '.mp3', '.wav', '.aac', '.flac', '.ogg', '.m4a',
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff',
+]);
+const uploadStaticOptions = {
+  dotfiles: 'deny',
+  index: false,
+  setHeaders(res, filePath) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox");
+    if (!INLINE_MEDIA_EXT.has(path.extname(filePath).toLowerCase())) {
+      res.setHeader('Content-Disposition', 'attachment');
+      res.setHeader('Content-Type', 'application/octet-stream');
+    }
+  },
+};
+app.use('/uploads', express.static(config.uploadDir, uploadStaticOptions));
+app.use('/public/uploads', express.static(config.uploadDir, uploadStaticOptions));
+app.use('/public', (req, res, next) => (req.path.startsWith('/uploads') ? res.status(404).end() : next()), express.static(path.resolve(process.cwd(), 'public'), { dotfiles: 'deny' }));
+
 app.use('/api/auth', authRouter);
 app.use('/api/assets', assetsRouter);
 app.use('/api/playlists', playlistsRouter);
@@ -121,6 +139,7 @@ app.use(notFound);
 app.use(errorHandler);
 
 const server = app.listen(config.port, () => {
+  verifyFfmpegBinary();
   const scheduled = loadScheduledCampaigns();
   setupAutoCleanup();
   logEvent('SERVER', 'Server', `Vaimoz LivePilot backend online pada port ${config.port}`);

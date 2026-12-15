@@ -122,7 +122,8 @@ export function startStreamMonitoring(streamId, config) {
     channelId,
     broadcastId,
     youtubeStreamId,
-    intervalSeconds = 30,
+    // 30 detik menghabiskan ~2.880 unit kuota/hari per stream; 2 menit sudah cukup untuk statistik
+    intervalSeconds = 120,
   } = config;
 
   if (!broadcastId) {
@@ -154,7 +155,7 @@ export function startStreamMonitoring(streamId, config) {
         streamId
       );
 
-      logEvent('INFO', 'YouTube Analytics', `Stream #${streamId}: ${stats.concurrentViewers} viewers, ${stats.viewCount} total views`);
+      // Tidak menulis log setiap polling agar tabel logs tidak membengkak
 
       // Check for milestones
       const milestones = [10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000];
@@ -235,12 +236,18 @@ async function checkSmartStopCondition(streamId, currentViewers) {
     // Check if smart stop is enabled
     if (!config.smartStopEnabled) return;
 
-    const threshold = parseInt(config.smartStopViewerThreshold || '0');
-    const delayMinutes = parseInt(config.smartStopDelayMinutes || '15');
+    const threshold = parseInt(config.smartStopViewerThreshold || '0', 10) || 0;
+    const delayMinutes = Math.min(Math.max(parseInt(config.smartStopDelayMinutes || '15', 10) || 15, 1), 240);
 
-    // If viewers above threshold, delay stop
-    if (currentViewers > threshold) {
-      const newStopTime = new Date(Date.now() + delayMinutes * 60 * 1000).toISOString();
+    // Smart Stop hanya relevan untuk stream yang punya durasi (planned_stop_at)
+    if (!stream.planned_stop_at) return;
+    const plannedStop = new Date(stream.planned_stop_at).getTime();
+
+    // Hanya perpanjang saat mendekati/melewati waktu stop, dan tidak pernah memajukan waktu stop
+    if (currentViewers > threshold && Date.now() + delayMinutes * 60 * 1000 > plannedStop) {
+      const currentDelay = stream.smart_stop_delayed_until ? new Date(stream.smart_stop_delayed_until).getTime() : 0;
+      const newStopMs = Math.max(plannedStop, currentDelay, Date.now() + delayMinutes * 60 * 1000);
+      const newStopTime = new Date(newStopMs).toISOString();
       
       db.prepare(`
         UPDATE streams 
