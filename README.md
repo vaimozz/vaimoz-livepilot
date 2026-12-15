@@ -8,7 +8,7 @@
 
 Platform live streaming automation berbasis web untuk konten creator. Streaming otomatis 24/7 ke YouTube dengan FFmpeg, integrasi YouTube Data API v3, chatbot otomatis, real-time analytics, penjadwalan fleksibel, dan notifikasi Telegram.
 
-**[⚡ Quick Start](#-quick-start) · [🐳 Docker](#-docker) · [📡 API](#-api-reference) · [🔧 Troubleshooting](#-troubleshooting)**
+**[⚡ Quick Start](#quick-start) · [🐳 Docker](#docker) · [📡 API](#api-reference) · [🔧 Troubleshooting](#troubleshooting)**
 
 ---
 
@@ -40,59 +40,104 @@ Platform live streaming automation berbasis web untuk konten creator. Streaming 
 
 ## Quick Start
 
-### 1. Clone dan Install
+Cara tercepat adalah memasang di VPS (Ubuntu 22.04/24.04 atau Debian 12) dengan satu perintah. Tidak perlu clone, edit `.env`, atau memasang Node.js/FFmpeg sendiri.
+
+### 1. Install
+
+Login ke VPS sebagai root, lalu jalankan:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vaimozz/vaimoz-livepilot/main/install.sh | sudo bash
+```
+
+Installer akan menanyakan beberapa hal. Semuanya boleh dikosongkan (tekan Enter):
+
+| Pertanyaan | Isi dengan |
+|---|---|
+| Pindah dari VPS lama? | IP VPS lama jika ingin membawa data lama ([lihat di bawah](#pindah-ke-vps-baru)), Enter jika install baru |
+| Domain | Domain yang sudah diarahkan ke IP VPS ini, atau Enter jika belum punya |
+| Google Client ID/Secret | Untuk mode YouTube API, bisa diisi nanti |
+| Telegram Bot Token/Chat ID | Untuk notifikasi, bisa diisi nanti |
+
+Selesai dalam beberapa menit. Node.js, FFmpeg, PM2, Nginx, firewall, swap (jika RAM kecil), dan SSL (jika ada domain) dipasang otomatis.
+
+### 2. Login
+
+Di akhir instalasi muncul **URL**, username `admin`, dan **password**. Catat password itu, lalu buka URL tersebut di browser.
+
+### 3. Mulai Streaming
+
+- **Manual RTMP**: langsung bisa dipakai. Upload video di menu Aset, buat campaign, tempel stream key YouTube/Facebook.
+- **YouTube API** (buat siaran otomatis, chatbot, analytics): butuh domain dan Google OAuth. Ikuti [Google Cloud Console Setup](#google-cloud-console-setup), lalu jalankan ulang perintah install dengan `GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=... DOMAIN=...` (aman dijalankan ulang, data tidak ditimpa).
+
+### Perintah Sehari-hari
+
+```bash
+livepilot update                 # update ke versi terbaru (database dibackup dulu)
+livepilot logs                   # lihat log aplikasi
+livepilot status | restart       # status / restart aplikasi
+livepilot backup                 # backup database
+livepilot password               # reset password admin
+sudo livepilot export            # arsipkan semua data ke satu file .tar (untuk pindah VPS)
+sudo livepilot import FILE.tar   # pulihkan arsip
+sudo livepilot pull IP_VPS_LAMA  # tarik data langsung dari VPS lain lewat SSH
+```
+
+### Pindah ke VPS Baru
+
+Database, video/thumbnail/audio, `.env`, akun YouTube yang sudah terhubung, campaign, dan jadwal semuanya ikut pindah.
+
+**Cara 1, VPS lama masih hidup (paling mudah).** Di VPS baru jalankan perintah install di atas, lalu isi IP VPS lama saat ditanya `Pindah dari VPS lama?`. Masukkan password root VPS lama saat diminta. Tidak perlu memasang apa pun di VPS lama. Versi tanpa pertanyaan:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vaimozz/vaimoz-livepilot/main/install.sh | sudo OLD_VPS=root@IP_VPS_LAMA bash
+```
+
+Port SSH bukan 22? Pakai `OLD_VPS=root@IP:2222`. Login sebagai user non-root (mis. `ubuntu@IP`) juga bisa asalkan user tersebut punya sudo tanpa password.
+
+**Cara 2, lewat file (mis. sebelum masa trial habis).** Di VPS lama:
+
+```bash
+sudo livepilot export                     # hasil: /root/livepilot-data-TANGGAL.tar
+# instalasi lama tanpa perintah export:
+curl -fsSL https://raw.githubusercontent.com/vaimozz/vaimoz-livepilot/main/scripts/vps-data.sh | sudo bash -s -- export
+```
+
+Simpan file `.tar` itu (mis. `scp root@IP_VPS_LAMA:/root/livepilot-data-*.tar .`), salin ke VPS baru, lalu:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vaimozz/vaimoz-livepilot/main/install.sh | sudo RESTORE_FILE=/root/livepilot-data-TANGGAL.tar bash
+```
+
+> Setelah pindah, alamat (IP/domain) di `.env` otomatis disesuaikan dengan VPS baru. Jika memakai domain, arahkan A record domain ke IP VPS baru **sebelum** menjalankan installer agar SSL bisa dipasang. Jika alamat berubah dan memakai mode YouTube API, daftarkan redirect URI baru yang ditampilkan installer di Google Cloud Console. Data di VPS yang sudah mati tidak bisa diambil lagi, jadi lakukan export sebelum masa trial habis.
+
+---
+
+## Jalankan di Komputer Sendiri (Development)
+
+Butuh Node.js v18+ (disarankan v22) dan FFmpeg.
 
 ```bash
 git clone https://github.com/vaimozz/vaimoz-livepilot.git
 cd vaimoz-livepilot
 npm install
-```
-
-### 2. Konfigurasi Environment
-
-```bash
 cp .env.example .env
-node scripts/generate-secret.js   # generate JWT_SECRET
+node scripts/generate-secret.js   # salin hasilnya ke JWT_SECRET di .env
 ```
 
-Edit `.env` — minimal yang harus diisi:
-
-```env
-JWT_SECRET=hasil_dari_generate_secret_di_atas
-ADMIN_PASSWORD=passwordkuat123   # ganti dari default!
-
-# Untuk mode YouTube API (opsional jika hanya pakai Manual RTMP)
-GOOGLE_CLIENT_ID=your_client_id
-GOOGLE_CLIENT_SECRET=your_client_secret
-GOOGLE_REDIRECT_URI=http://localhost:8787/api/youtube/callback
-```
-
-> **Penting:** Jangan gunakan password default `admin123` — server akan menampilkan peringatan saat startup.
-
-### 3. Jalankan
+Di `.env`, isi minimal `JWT_SECRET` dan `ADMIN_PASSWORD` (jangan pakai default `admin123`). Untuk mode YouTube API tambahkan `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, dan `GOOGLE_REDIRECT_URI=http://localhost:8787/api/youtube/callback`.
 
 ```bash
-# Development (frontend + backend berjalan bersamaan)
-npm run dev
+npm run dev     # frontend http://localhost:5173 + backend http://localhost:8787
 ```
 
-| URL | Keterangan |
-|---|---|
-| http://localhost:5173 | Frontend (Vite dev server) |
-| http://localhost:8787 | Backend API |
-
-Login pertama: username `admin`, password sesuai `ADMIN_PASSWORD` di `.env`.
-
-### 4. Build Production
-
-```bash
-npm run build   # build frontend ke public/frontend/
-npm start       # jalankan server production
-```
+Login dengan username `admin` dan password sesuai `ADMIN_PASSWORD`. Untuk mode production: `npm run build && npm start`.
 
 ---
 
-## Instalasi di VPS/Server
+## Instalasi Manual di VPS
+
+Jika tidak ingin memakai installer satu perintah, ikuti langkah berikut.
 
 ### Install Dependencies
 
