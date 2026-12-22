@@ -5,7 +5,7 @@ function httpError(message, status = 400) {
   return Object.assign(new Error(message), { status });
 }
 
-function idList(value) {
+export function idList(value) {
   return Array.isArray(value) ? value.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];
 }
 

@@ -4,17 +4,20 @@ import { Button } from '@/components/ui/button.jsx';
 import { GDriveModal } from '@/features/assets/GDriveModal.jsx';
 import { api } from '@/lib/api.js';
 import { cx } from '@/lib/cn.js';
+import { VideoPlaylistSettings } from './VideoPlaylistSettings.jsx';
 import {
   countChatbotMessages,
   formatAssetRotation,
   formatAutoChatbotSettings,
   formatManualEncoderSettings,
+  formatVideoPlayMode,
+  getSelectedAssetsInOrder,
   getEncoderPresetByResolution,
   toggleSelection,
 } from '@/lib/campaignUtils.js';
 
 // ─── Mini video preview card ──────────────────────────────────────────────────
-function VideoCard({ asset, isSelected, onToggle }) {
+function VideoCard({ asset, isSelected, order = 0, onToggle }) {
   const videoRef = useRef(null);
   const key = String(asset.id || asset.name);
 
@@ -63,13 +66,13 @@ function VideoCard({ asset, isSelected, onToggle }) {
         {/* Checkmark */}
         <div
           className={cx(
-            'absolute right-2 top-2 flex h-5 w-5 items-center justify-center rounded border transition',
+            'absolute right-2 top-2 flex h-5 min-w-5 items-center justify-center rounded border px-1 transition',
             isSelected
               ? 'border-cyan-400 bg-cyan-500 text-white shadow shadow-cyan-500/40'
               : 'border-slate-500 bg-black/40 text-transparent'
           )}
         >
-          <span className="text-[10px] font-black leading-none">✓</span>
+          <span className="text-[10px] font-black leading-none">{order || '✓'}</span>
         </div>
 
         {/* Ukuran badge */}
@@ -202,6 +205,7 @@ export function AssetSelectorPanel({
 
   const selectedVideoIds = state.youtubeSelectedVideoNames; // field ini sekarang berisi id string
   const selectedThumbnailIds = state.youtubeSelectedThumbnailNames;
+  const selectedVideos = getSelectedAssetsInOrder(campaignVideoAssets, selectedVideoIds);
 
   const toggleVideo = (id) =>
     setters.setYoutubeSelectedVideoNames((items) => toggleSelection(items, id));
@@ -307,13 +311,19 @@ export function AssetSelectorPanel({
           <div>
             <p className="text-sm font-bold text-white">Sumber Video</p>
             <p className="mt-1 text-xs text-slate-500">
-              Pilih video dari Pustaka Aset. Server memutar secara acak saat live dimulai.
+              Pilih video dari Pustaka Aset, lalu tentukan cara memutarnya.
             </p>
           </div>
           <span className="flex-shrink-0 rounded-full bg-cyan-500/10 px-2.5 py-1 text-[10px] font-bold text-cyan-300">
             {selectedVideoIds.length} dipilih
           </span>
         </div>
+
+        <VideoPlaylistSettings
+          mode={state.videoPlayMode}
+          onModeChange={setters.setVideoPlayMode}
+          videos={selectedVideos}
+        />
 
         {isLoadingAssets ? (
           <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-800 bg-slate-900/50 px-4 py-8 text-xs text-slate-400">
@@ -327,7 +337,8 @@ export function AssetSelectorPanel({
                 <VideoCard
                   key={id}
                   asset={asset}
-                  isSelected={selectedVideoIds.includes(id) || selectedVideoIds.includes(asset.name)}
+                  isSelected={selectedVideos.includes(asset)}
+                  order={state.videoPlayMode === 'sequential' ? selectedVideos.indexOf(asset) + 1 : 0}
                   onToggle={toggleVideo}
                 />
               );
@@ -359,7 +370,7 @@ export function AssetSelectorPanel({
           </button>
         </div>
         <p className="mt-3 rounded-xl bg-slate-900 px-3 py-2 text-[11px] text-slate-400">
-          {formatAssetRotation('Video', selectedVideoIds.length)}
+          {formatVideoPlayMode(state.videoPlayMode, selectedVideos.length)}
         </p>
       </div>
 

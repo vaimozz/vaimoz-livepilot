@@ -6,7 +6,8 @@ import { serializeCampaign, serializeStream } from '../../utils/serializers.js';
 import { startFfmpegStream, startSimulcastStream, ACTIVE_STATUS_SQL } from '../ffmpegRunner.js';
 import { startYoutubeLiveCampaign } from '../youtubeLiveService.js';
 import { stopScheduledCampaign } from '../scheduler.js';
-import { pickCampaignVideo, pickCampaignThumbnail, pickCampaignTitle, hasActiveStream } from '../../utils/campaignAssets.js';
+import { pickCampaignThumbnail, pickCampaignTitle, hasActiveStream } from '../../utils/campaignAssets.js';
+import { resolveCampaignVideos, playlistSummary } from '../videoPlaylist.js';
 import {
   startChatbot,
   stopChatbot,
@@ -96,13 +97,18 @@ campaignsRouter.post('/:id/start', asyncHandler(async (req, res) => {
   const id = Number(req.params.id);
   const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(id);
   if (!campaign) return res.status(404).json({ error: 'Kampanye tidak ditemukan.' });
-  if (hasActiveStream(id)) return res.status(409).json({ error: 'Kampanye ini sudah live. Hentikan dulu sebelum memulai lagi.' });
 
   let cfg = {};
   try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
 
   let rtmpUrl   = String(req.body.rtmpUrl   || cfg.rtmpUrl   || '').trim();
   let streamKey = String(req.body.streamKey || cfg.streamKey || '').trim();
+
+  // Ditentukan lebih dulu supaya video yang bermasalah tidak meninggalkan live kosong di Facebook
+  const videos = await resolveCampaignVideos(cfg, campaign.name);
+  const chosenVideo = videos.video;
+  // Dicek setelah membaca format video (async) agar klik ganda tidak memulai dua live
+  if (hasActiveStream(id)) return res.status(409).json({ error: 'Kampanye ini sudah live. Hentikan dulu sebelum memulai lagi.' });
 
   // Facebook Live via Graph API: buat live video dan pakai RTMPS dinamis dari Facebook
   let facebookLive = null;
@@ -124,7 +130,6 @@ campaignsRouter.post('/:id/start', asyncHandler(async (req, res) => {
     return res.status(400).json({ error: 'RTMP URL tidak ditemukan. Isi RTMP URL di form kampanye dan simpan draft dulu.' });
   }
 
-  const chosenVideo = pickCampaignVideo(cfg);
   const chosenThumbnail = cfg.thumbnailMode === 'Tanpa thumbnail' ? null : pickCampaignThumbnail(cfg);
   const chosenTitle = pickCampaignTitle(cfg.liveTitles, campaign.name);
 
@@ -134,7 +139,7 @@ campaignsRouter.post('/:id/start', asyncHandler(async (req, res) => {
 
   let started;
   try {
-    started = startFfmpegStream({ campaignId: id, platform, inputPath: chosenVideo.path, rtmpUrl, streamKey, encoder, durationMinutes });
+    started = startFfmpegStream({ campaignId: id, platform, inputPath: chosenVideo.path, playlist: videos.playlist, rtmpUrl, streamKey, encoder, durationMinutes });
   } catch (err) {
     if (facebookLive) {
       const pageRow = db.prepare('SELECT access_token FROM facebook_pages WHERE page_id = ?').get(String(cfg.facebookPageId));
@@ -156,6 +161,7 @@ campaignsRouter.post('/:id/start', asyncHandler(async (req, res) => {
     streamId: started.streamId,
     pid: started.pid,
     chosenVideo:     { id: chosenVideo.id, name: chosenVideo.name },
+    ...playlistSummary(videos),
     chosenThumbnail: chosenThumbnail ? { id: chosenThumbnail.id, name: chosenThumbnail.name } : null,
     chosenTitle,
     facebookWatchUrl: facebookLive?.permalinkUrl ?? null,
@@ -204,6 +210,8 @@ campaignsRouter.post('/:id/start-youtube-live', asyncHandler(async (req, res) =>
     streamId: result.streamId,
     pid: result.pid,
     chosenVideo: result.chosenVideo,
+    playlist: result.playlist,
+    skippedVideos: result.skippedVideos,
     chosenThumbnail: result.chosenThumbnail,
     chosenTitle: result.chosenTitle,
     youtube: {
@@ -236,12 +244,14 @@ campaignsRouter.post('/:id/start-simulcast', asyncHandler(async (req, res) => {
   for (const t of targets) {
     if (!t || !t.rtmpUrl) return res.status(400).json({ error: `Target "${t?.name || '?'}" tidak memiliki RTMP URL.` });
   }
-  if (hasActiveStream(id)) return res.status(409).json({ error: 'Kampanye ini sudah live. Hentikan dulu sebelum memulai lagi.' });
 
   let cfg = {};
   try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
 
-  const chosenVideo = pickCampaignVideo(cfg);
+  const videos = await resolveCampaignVideos(cfg, campaign.name);
+  const chosenVideo = videos.video;
+  // Dicek setelah membaca format video (async) agar klik ganda tidak memulai dua live
+  if (hasActiveStream(id)) return res.status(409).json({ error: 'Kampanye ini sudah live. Hentikan dulu sebelum memulai lagi.' });
   const encoder = cfg.encoder || {};
   const durationMinutes = Number(req.body.durationMinutes) > 0 ? Number(req.body.durationMinutes) : undefined;
 
@@ -249,6 +259,7 @@ campaignsRouter.post('/:id/start-simulcast', asyncHandler(async (req, res) => {
     campaignId: id,
     platform: `Simulcast (${targets.map((t) => t.name).join(', ')})`,
     inputPath: chosenVideo.path,
+    playlist: videos.playlist,
     targets,
     encoder,
     durationMinutes,
@@ -262,6 +273,7 @@ campaignsRouter.post('/:id/start-simulcast', asyncHandler(async (req, res) => {
     streamId: started.streamId,
     pid: started.pid,
     chosenVideo: { id: chosenVideo.id, name: chosenVideo.name },
+    ...playlistSummary(videos),
     targets: targets.map((t) => ({ name: t.name })),
   });
 }));

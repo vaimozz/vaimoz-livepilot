@@ -5,7 +5,8 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import { serializeStream } from '../../utils/serializers.js';
 import { listRunningStreams, startFfmpegStream, stopFfmpegStream, resetCampaignStatusIfIdle, ACTIVE_STATUS_SQL } from '../ffmpegRunner.js';
 import { getLiveStreamStats } from '../youtubeAnalyticsService.js';
-import { pickCampaignVideo, pickCampaignThumbnail, pickCampaignTitle, hasActiveStream } from '../../utils/campaignAssets.js';
+import { pickCampaignThumbnail, pickCampaignTitle, hasActiveStream } from '../../utils/campaignAssets.js';
+import { resolveCampaignVideos, playlistSummary } from '../videoPlaylist.js';
 
 export const streamsRouter = Router();
 streamsRouter.use(requireAuth);
@@ -77,7 +78,6 @@ streamsRouter.post('/start-campaign', asyncHandler(async (req, res) => {
 
   const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(campaignId);
   if (!campaign) return res.status(404).json({ error: 'Kampanye tidak ditemukan.' });
-  if (hasActiveStream(campaignId)) return res.status(409).json({ error: 'Kampanye ini sudah memiliki stream yang aktif.' });
 
   let cfg = {};
   try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
@@ -86,14 +86,17 @@ streamsRouter.post('/start-campaign', asyncHandler(async (req, res) => {
   const streamKey = String(req.body.streamKey || cfg.streamKey || '').trim();
   if (!rtmpUrl) return res.status(400).json({ error: 'RTMP URL wajib diisi untuk memulai stream.' });
 
-  const chosenVideo = pickCampaignVideo(cfg);
+  const videos = await resolveCampaignVideos(cfg, campaign.name);
+  const chosenVideo = videos.video;
+  // Dicek setelah membaca format video (async) agar klik ganda tidak memulai dua live
+  if (hasActiveStream(campaignId)) return res.status(409).json({ error: 'Kampanye ini sudah memiliki stream yang aktif.' });
   const chosenThumbnail = cfg.thumbnailMode === 'Tanpa thumbnail' ? null : pickCampaignThumbnail(cfg);
   const chosenTitle = pickCampaignTitle(cfg.liveTitles, campaign.name);
 
   const encoder  = cfg.encoder || req.body.encoder || {};
   const platform = cfg.platform || 'Manual RTMP';
 
-  const started = startFfmpegStream({ campaignId, platform, inputPath: chosenVideo.path, rtmpUrl, streamKey, encoder });
+  const started = startFfmpegStream({ campaignId, platform, inputPath: chosenVideo.path, playlist: videos.playlist, rtmpUrl, streamKey, encoder });
   db.prepare('UPDATE campaigns SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Aktif', campaignId);
 
   db.prepare(
@@ -104,6 +107,7 @@ streamsRouter.post('/start-campaign', asyncHandler(async (req, res) => {
     streamId: started.streamId,
     pid: started.pid,
     chosenVideo:     { id: chosenVideo.id, name: chosenVideo.name },
+    ...playlistSummary(videos),
     chosenThumbnail: chosenThumbnail ? { id: chosenThumbnail.id, name: chosenThumbnail.name } : null,
     chosenTitle,
   });

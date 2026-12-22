@@ -13,11 +13,14 @@ import {
   formatAutoChatbotSettings,
   formatManualCampaignSchedule,
   formatManualEncoderSettings,
+  formatPlaylistResult,
   formatReplayPrivacy,
   formatSmartStopRule,
+  formatVideoPlayMode,
   formatYouTubeCampaignSettings,
   formatYoutubePlaylistSelection,
   formatYoutubeScheduleMode,
+  getSelectedAssetsInOrder,
   shouldShowCampaignAssetRunner,
 } from '@/lib/campaignUtils.js';
 import { CampaignModeSelector } from './CampaignModeSelector.jsx';
@@ -96,6 +99,7 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
   const [newYoutubePlaylistName, setNewYoutubePlaylistName] = useState('');
   const [youtubeSelectedVideoNames, setYoutubeSelectedVideoNames] = useState([]);
   const [youtubeSelectedThumbnailNames, setYoutubeSelectedThumbnailNames] = useState([]);
+  const [videoPlayMode, setVideoPlayMode] = useState('single');
   const [campaignAssets, setCampaignAssets] = useState([]);
   const [isLoadingCampaignAssets, setIsLoadingCampaignAssets] = useState(false);
   const [youtubeTags, setYoutubeTags] = useState('');
@@ -246,6 +250,7 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
     if (!editCampaign) return;
     const { mode, config } = editCampaign;
     setCampaignMode(mode);
+    setVideoPlayMode(config.videoPlayMode || 'single');
     if (mode === 'Manual (RTMP)') {
       setManualCampaignName(editCampaign.name || '');
       setManualPlatform(config.platform || 'YouTube Manual RTMP');
@@ -333,8 +338,8 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
   }, [editCampaign, setEditCampaign]);
 
   const manualState = { manualCampaignName, manualPlatform, manualRtmpUrl, manualStreamKey, manualStartDate, manualStartTime, manualStopDate, manualStopTime, autoStopEnabled, smartStopEnabled, smartStopViewerThreshold, smartStopDelayMinutes, youtubeSmartHumanizeEnabled, youtubeSmartHumanizeMaxMins, manualEncoderMode, manualResolution, manualBitrate, manualFps };
-  const youtubeState = { youtubeCampaignName, youtubeChannels, youtubeMonetizationEnabled, youtubeAiContentAnswer, youtubeChannelId, youtubeTags, youtubeReplayPrivacy, youtubeCategoryId, youtubeScheduleType, youtubeDurationMode, youtubeRandomStopMin, youtubeRandomStopMax, youtubeRepeatLiveDuration, youtubeRepeatBreakDuration, youtubeRepeatCount, youtubeWeeklyDays, youtubeStartDate, youtubeStartTime, youtubeStopDate, youtubeStopTime, youtubeAutoStopEnabled, youtubeSmartStopEnabled, youtubeSmartStopViewerThreshold, youtubeSmartStopDelayMinutes, youtubeSmartHumanizeEnabled, youtubeSmartHumanizeMaxMins, youtubeEncoderMode, youtubeResolution, youtubeBitrate, youtubeFps, isYoutubeEncoderOpen, isYoutubeChatbotOpen, youtubeChatbotEnabled, youtubeChatbotMode, youtubeChatbotInterval, youtubeChatbotMessages, youtubeSelectedVideoNames, youtubeSelectedThumbnailNames, youtubeLiveTitles, youtubeDescription, youtubePrivacy, youtubeThumbnailMode };
-  const setters = { setManualCampaignName, setManualPlatform, setManualRtmpUrl, setManualStreamKey, setManualStartDate, setManualStartTime, setManualStopDate, setManualStopTime, setAutoStopEnabled, setSmartStopEnabled, setSmartStopViewerThreshold, setSmartStopDelayMinutes, setManualEncoderMode, setManualResolution, setManualBitrate, setManualFps, setYoutubeCampaignName, setYoutubeMonetizationEnabled, setYoutubeAiContentAnswer, setYoutubeChannelId, setYoutubeTags, setYoutubeReplayPrivacy, setYoutubeCategoryId, setYoutubeScheduleType, setYoutubeDurationMode, setYoutubeRandomStopMin, setYoutubeRandomStopMax, setYoutubeRepeatLiveDuration, setYoutubeRepeatBreakDuration, setYoutubeRepeatCount, setYoutubeWeeklyDays, setYoutubeStartDate, setYoutubeStartTime, setYoutubeStopDate, setYoutubeStopTime, setYoutubeAutoStopEnabled, setYoutubeSmartStopEnabled, setYoutubeSmartStopViewerThreshold, setYoutubeSmartStopDelayMinutes, setYoutubeSmartHumanizeEnabled, setYoutubeSmartHumanizeMaxMins, setYoutubeEncoderMode, setYoutubeResolution, setYoutubeBitrate, setYoutubeFps, setIsYoutubeEncoderOpen, setIsYoutubeChatbotOpen, setYoutubeChatbotEnabled, setYoutubeChatbotMode, setYoutubeChatbotInterval, setYoutubeChatbotMessages, setYoutubeSelectedVideoNames, setYoutubeSelectedThumbnailNames, setYoutubePlaylistId, setIsYoutubePlaylistModalOpen, setYoutubeLiveTitles, setYoutubeDescription, setYoutubePrivacy, setYoutubeThumbnailMode };
+  const youtubeState = { youtubeCampaignName, youtubeChannels, youtubeMonetizationEnabled, youtubeAiContentAnswer, youtubeChannelId, youtubeTags, youtubeReplayPrivacy, youtubeCategoryId, youtubeScheduleType, youtubeDurationMode, youtubeRandomStopMin, youtubeRandomStopMax, youtubeRepeatLiveDuration, youtubeRepeatBreakDuration, youtubeRepeatCount, youtubeWeeklyDays, youtubeStartDate, youtubeStartTime, youtubeStopDate, youtubeStopTime, youtubeAutoStopEnabled, youtubeSmartStopEnabled, youtubeSmartStopViewerThreshold, youtubeSmartStopDelayMinutes, youtubeSmartHumanizeEnabled, youtubeSmartHumanizeMaxMins, youtubeEncoderMode, youtubeResolution, youtubeBitrate, youtubeFps, isYoutubeEncoderOpen, isYoutubeChatbotOpen, youtubeChatbotEnabled, youtubeChatbotMode, youtubeChatbotInterval, youtubeChatbotMessages, youtubeSelectedVideoNames, youtubeSelectedThumbnailNames, videoPlayMode, youtubeLiveTitles, youtubeDescription, youtubePrivacy, youtubeThumbnailMode };
+  const setters = { setManualCampaignName, setManualPlatform, setManualRtmpUrl, setManualStreamKey, setManualStartDate, setManualStartTime, setManualStopDate, setManualStopTime, setAutoStopEnabled, setSmartStopEnabled, setSmartStopViewerThreshold, setSmartStopDelayMinutes, setManualEncoderMode, setManualResolution, setManualBitrate, setManualFps, setYoutubeCampaignName, setYoutubeMonetizationEnabled, setYoutubeAiContentAnswer, setYoutubeChannelId, setYoutubeTags, setYoutubeReplayPrivacy, setYoutubeCategoryId, setYoutubeScheduleType, setYoutubeDurationMode, setYoutubeRandomStopMin, setYoutubeRandomStopMax, setYoutubeRepeatLiveDuration, setYoutubeRepeatBreakDuration, setYoutubeRepeatCount, setYoutubeWeeklyDays, setYoutubeStartDate, setYoutubeStartTime, setYoutubeStopDate, setYoutubeStopTime, setYoutubeAutoStopEnabled, setYoutubeSmartStopEnabled, setYoutubeSmartStopViewerThreshold, setYoutubeSmartStopDelayMinutes, setYoutubeSmartHumanizeEnabled, setYoutubeSmartHumanizeMaxMins, setYoutubeEncoderMode, setYoutubeResolution, setYoutubeBitrate, setYoutubeFps, setIsYoutubeEncoderOpen, setIsYoutubeChatbotOpen, setYoutubeChatbotEnabled, setYoutubeChatbotMode, setYoutubeChatbotInterval, setYoutubeChatbotMessages, setYoutubeSelectedVideoNames, setYoutubeSelectedThumbnailNames, setVideoPlayMode, setYoutubePlaylistId, setIsYoutubePlaylistModalOpen, setYoutubeLiveTitles, setYoutubeDescription, setYoutubePrivacy, setYoutubeThumbnailMode };
 
   const changeYoutubeChannel = async (nextChannelId) => {
     setYoutubeChannelId(nextChannelId);
@@ -370,14 +375,13 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
     return diff;
   };
 
-  const manualSelectedVideoIds = () => campaignAssets
-    .filter((a) => a.type === 'Video' && (youtubeSelectedVideoNames.includes(String(a.id)) || youtubeSelectedVideoNames.includes(a.name)))
-    .map((a) => a.id);
+  // Urutan pilihan user dipertahankan karena dipakai sebagai urutan playlist
+  const selectedVideosInOrder = () => getSelectedAssetsInOrder(campaignVideoAssets, youtubeSelectedVideoNames);
 
   const saveManualDraft = async ({ schedule = true } = {}) => {
     setIsSavingDraft(true);
     try {
-      const videoAssetIds = manualSelectedVideoIds();
+      const videoAssetIds = selectedVideosInOrder().map((a) => a.id);
       const payload = {
         name: manualCampaignName.trim() || `Manual RTMP ${new Date().toLocaleString('id-ID')}`,
         mode: 'Manual (RTMP)',
@@ -387,6 +391,7 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
           rtmpUrl: manualRtmpUrl,
           streamKey: manualStreamKey,
           videoAssetIds,
+          videoPlayMode,
           startDate: manualStartDate,
           startTime: manualStartTime,
           stopDate: manualStopDate,
@@ -476,7 +481,7 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
         chosenTitle:     result.chosenTitle,
       });
       setCampaignMessage(
-        `🔴 Live dimulai! Video: ${result.chosenVideo?.name} | Judul: ${result.chosenTitle}`
+        `🔴 Live dimulai! ${formatPlaylistResult(result)} | Judul: ${result.chosenTitle}`
       );
     } catch (error) {
       setCampaignMessage(`Gagal memulai live: ${error instanceof Error ? error.message : 'Kesalahan tidak dikenal.'}`);
@@ -535,7 +540,7 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
       });
 
       setCampaignMessage(
-        `🔴 YouTube Live started! Video: ${result.chosenVideo?.name} | Watch: ${result.youtube?.watchUrl}`
+        `🔴 YouTube Live started! ${formatPlaylistResult(result)} | Watch: ${result.youtube?.watchUrl}`
       );
     } catch (error) {
       setCampaignMessage(
@@ -561,9 +566,7 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
 
   // ── Simpan draft YouTube API ─────────────────────────────────────────────
   const saveCampaignDraft = async () => {
-    const selectedVideos = campaignAssets.filter((a) =>
-      (youtubeSelectedVideoNames.includes(String(a.id)) || youtubeSelectedVideoNames.includes(a.name)) && a.type === 'Video'
-    );
+    const selectedVideos = selectedVideosInOrder();
     const selectedThumbnails = campaignAssets.filter((a) =>
       (youtubeSelectedThumbnailNames.includes(String(a.id)) || youtubeSelectedThumbnailNames.includes(a.name)) &&
       (a.type === 'Images' || a.type === 'Thumbnail')
@@ -573,7 +576,7 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
     if (isManualMode) return saveManualDraft();
 
     try {
-      const summary = `Draft kampanye ${campaignMode} berhasil disiapkan. ${formatYoutubeScheduleMode(youtubeScheduleType, youtubeDurationMode)}. ${formatYoutubePlaylistSelection(selectedYoutubePlaylist)}. ${formatAssetRotation('Video', selectedVideos.length)}. ${formatAssetRotation('Thumbnail', selectedThumbnails.length)}. ${formatManualCampaignSchedule(youtubeStartDate, youtubeStartTime, youtubeStopDate, youtubeStopTime, youtubeAutoStopEnabled)}. ${formatSmartStopRule(youtubeSmartStopEnabled, youtubeSmartStopViewerThreshold, youtubeSmartStopDelayMinutes)}. ${formatManualEncoderSettings(youtubeEncoderMode, youtubeBitrate, youtubeFps, youtubeResolution)}. ${formatReplayPrivacy(youtubeReplayPrivacy)}. ${formatAutoChatbotSettings(youtubeChatbotEnabled, youtubeChatbotMode, youtubeChatbotInterval, youtubeChatbotMessages)}. ${formatYouTubeCampaignSettings(youtubeMonetizationEnabled, youtubeAiContentAnswer, youtubeTags)}.`;
+      const summary = `Draft kampanye ${campaignMode} berhasil disiapkan. ${formatYoutubeScheduleMode(youtubeScheduleType, youtubeDurationMode)}. ${formatYoutubePlaylistSelection(selectedYoutubePlaylist)}. ${formatVideoPlayMode(videoPlayMode, selectedVideos.length)}. ${formatAssetRotation('Thumbnail', selectedThumbnails.length)}. ${formatManualCampaignSchedule(youtubeStartDate, youtubeStartTime, youtubeStopDate, youtubeStopTime, youtubeAutoStopEnabled)}. ${formatSmartStopRule(youtubeSmartStopEnabled, youtubeSmartStopViewerThreshold, youtubeSmartStopDelayMinutes)}. ${formatManualEncoderSettings(youtubeEncoderMode, youtubeBitrate, youtubeFps, youtubeResolution)}. ${formatReplayPrivacy(youtubeReplayPrivacy)}. ${formatAutoChatbotSettings(youtubeChatbotEnabled, youtubeChatbotMode, youtubeChatbotInterval, youtubeChatbotMessages)}. ${formatYouTubeCampaignSettings(youtubeMonetizationEnabled, youtubeAiContentAnswer, youtubeTags)}.`;
       
       const payload = {
         name: youtubeCampaignName.trim() || (editCampaign?.name) || `YouTube API ${new Date().toLocaleString('id-ID')}`,
@@ -595,6 +598,7 @@ export function CampaignPage({ editCampaign, setEditCampaign }) {
           youtubePlaylistId: selectedYoutubePlaylist?.id || '',
           // Asset IDs + paths
           videoAssetIds: selectedVideos.map((a) => a.id),
+          videoPlayMode,
           videoNames: selectedVideos.map((a) => a.name),
           videoPaths: selectedVideos.map((a) => a.path || a.url || a.name),
           thumbnailAssetIds: selectedThumbnails.map((a) => a.id),

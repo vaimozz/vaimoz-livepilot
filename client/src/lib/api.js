@@ -137,6 +137,8 @@ export const api = {
     }),
     rename: (id, name) => apiRequest(`/assets/${id}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
     remove: (id) => apiRequest(`/assets/${id}`, { method: 'DELETE' }),
+    checkPlaylist: (ids) => apiRequest('/assets/playlist/check', { method: 'POST', body: JSON.stringify({ ids }) }),
+    preparePlaylist: (ids) => apiRequest('/assets/playlist/prepare', { method: 'POST', body: JSON.stringify({ ids }) }),
     gdriveStart: (url) => apiRequest('/assets/gdrive', { method: 'POST', body: JSON.stringify({ url }) }),
     gdriveProgress: (jobId) => apiRequest(`/assets/gdrive/progress/${encodeURIComponent(jobId)}`),
   },

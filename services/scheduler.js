@@ -2,7 +2,7 @@ import cron from 'node-cron';
 import { db, logEvent, readJson, writeJson } from '../db/database.js';
 import { startFfmpegStream, cancelAutoStop as cancelStreamAutoStop } from './ffmpegRunner.js';
 import { stopActiveCampaignStream } from './streamManager.js';
-import { pickCampaignVideo } from '../utils/campaignAssets.js';
+import { resolveCampaignVideos } from './videoPlaylist.js';
 
 const jobs = new Map();
 
@@ -272,11 +272,12 @@ async function executeCampaign(campaignId) {
         recordExecution(campaign.id, 'failed', 0, errorMsg);
         return;
       }
-      const video = pickCampaignVideo(config);
+      const { video, playlist } = await resolveCampaignVideos(config, campaign.name);
       streamResult = startFfmpegStream({
         campaignId: campaign.id,
         platform: config.platform || campaign.mode,
         inputPath: video.path,
+        playlist,
         rtmpUrl: config.rtmpUrl,
         streamKey: config.streamKey,
         encoder: config.encoder,

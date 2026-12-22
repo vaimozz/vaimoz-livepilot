@@ -18,7 +18,7 @@ Platform live streaming automation berbasis web untuk konten creator. Streaming 
 |---|---|
 | **Streaming** | FFmpeg streaming, YouTube Live API, Manual RTMP, auto-reconnect (3x retry) |
 | **Aset** | Upload lokal, import Google Drive, library management, metadata otomatis |
-| **Campaign** | YouTube API mode, Manual RTMP mode, rotasi video/thumbnail acak |
+| **Campaign** | YouTube API mode, Manual RTMP mode, rotasi video/thumbnail acak, playlist video (urut/acak) dalam satu live |
 | **Otomasi** | Scheduler recurring (harian/mingguan/bulanan), Smart Stop, Smart Humanizer |
 | **Chatbot** | Kirim pesan ke live chat otomatis, interval custom, mode sequential/random |
 | **Analytics** | Concurrent viewers, total views, likes, comments, grafik harian |

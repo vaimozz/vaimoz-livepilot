@@ -10,6 +10,7 @@ import { triggerWebhooks } from './webhookService.js';
 import { stopChatbot } from './youtubeChatService.js';
 import { stopStreamMonitoring } from './youtubeAnalyticsService.js';
 import { cleanupFailedStream } from './youtubeLiveService.js';
+import { closePlaylist, openPlaylist, writePlaylistFile } from './videoPlaylist.js';
 
 /** Status stream yang dianggap masih "hidup" (termasuk yang sedang menunggu reconnect). */
 export const ACTIVE_STREAM_STATUSES = ['Starting', 'Online', 'Reconnecting'];
@@ -232,10 +233,21 @@ async function cleanupYoutubeAfterExit(streamId, { manual }) {
 
 // ── Lifecycle proses ─────────────────────────────────────────────────────────
 
+/** Argumen input FFmpeg: satu video diulang terus, atau daftar playlist yang diulang terus. */
+function inputArgs(resolvedInput, listPath) {
+  if (listPath) return ['-re', '-stream_loop', '-1', '-f', 'concat', '-safe', '0', '-i', listPath];
+  return ['-re', '-stream_loop', '-1', '-i', resolvedInput];
+}
+
 function launch(streamId, ctx) {
   const { args, secrets, campaignName, label } = ctx;
   let child;
   try {
+    if (ctx.playlist) {
+      // Setelah koneksi putus, lanjut dari video yang terakhir tayang
+      writePlaylistFile(ctx.playlist, ctx.playedSeconds);
+      ctx.playedSeconds = 0;
+    }
     child = spawn(config.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (err) {
     handleEnded(streamId, ctx, { child: null, startedMs: Date.now(), code: null, signal: null, spawnError: err });
@@ -268,6 +280,9 @@ function launch(streamId, ctx) {
     for (const raw of buffer.toString().split(/[\r\n]+/)) {
       const line = raw.trim();
       if (!line) continue;
+      // Dibaca terpisah: pada mode stream copy baris progres tidak selalu berisi frame=
+      const time = line.includes('bitrate=') && line.match(/time=(\d+):(\d+):([\d.]+)/);
+      if (time) ctx.playedSeconds = Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3]);
       if (line.includes('frame=') && (line.includes('fps=') || line.includes('bitrate='))) {
         const parsed = parseHealthFromStderr(line);
         if (parsed) streamHealth.set(streamId, { ...parsed, updatedAt: new Date().toISOString() });
@@ -283,6 +298,7 @@ function launch(streamId, ctx) {
 }
 
 function finalizeStopped(streamId, ctx, { manual, code, signal }) {
+  closePlaylist(ctx.playlist);
   setStreamStatus(streamId, 'Stopped', true);
   cancelAutoStop(streamId);
   try { stopChatbot(streamId); stopStreamMonitoring(streamId); } catch { /* abaikan */ }
@@ -295,6 +311,7 @@ function finalizeStopped(streamId, ctx, { manual, code, signal }) {
 }
 
 function finalizeError(streamId, ctx, { code, signal, spawnError }) {
+  closePlaylist(ctx.playlist);
   setStreamStatus(streamId, 'Error', true);
   cancelAutoStop(streamId);
   try { stopChatbot(streamId); stopStreamMonitoring(streamId); } catch { /* abaikan */ }
@@ -327,7 +344,8 @@ function handleEnded(streamId, ctx, { child, startedMs, code, signal, spawnError
 
   // Stop manual sudah ditandai lewat status 'Stopping'. Sinyal dari luar (mis. OOM killer
   // mengirim SIGKILL) dianggap putus dan ikut reconnect.
-  const isError = !manual && (Boolean(signal) || code !== 0);
+  // Playlist diulang tanpa akhir, jadi keluar normal (kode 0) berarti ada file yang gagal dibuka.
+  const isError = !manual && (Boolean(signal) || code !== 0 || Boolean(ctx.playlist));
   if (!isError) return finalizeStopped(streamId, ctx, { manual, code, signal });
 
   // Stream yang sempat stabil → hitungan reconnect mulai dari awal lagi.
@@ -367,10 +385,11 @@ function plannedStopFrom(durationMinutes) {
   return Number.isFinite(mins) && mins > 0 ? new Date(Date.now() + mins * 60000).toISOString() : null;
 }
 
-export function startFfmpegStream({ campaignId = null, platform = 'Manual RTMP', inputPath, rtmpUrl, streamKey, encoder, durationMinutes }) {
+export function startFfmpegStream({ campaignId = null, platform = 'Manual RTMP', inputPath, playlist = null, rtmpUrl, streamKey, encoder, durationMinutes }) {
   const resolvedInput = resolveInputPath(inputPath);
   const outputUrl = buildOutputUrl({ rtmpUrl, streamKey });
-  const args = ['-hide_banner', '-re', '-stream_loop', '-1', '-i', resolvedInput, ...encoderArgs(encoder), '-f', 'flv', outputUrl];
+  // Dibuat sebelum baris stream disimpan: bila gagal (disk penuh), tidak ada stream yang tertinggal 'Starting'
+  const livePlaylist = playlist ? openPlaylist(playlist) : null;
   const startedAt = new Date().toISOString();
   const plannedStopTime = plannedStopFrom(durationMinutes);
   const campaignName = campaignNameOf(campaignId);
@@ -382,14 +401,17 @@ export function startFfmpegStream({ campaignId = null, platform = 'Manual RTMP',
   `).run(campaignId, platform, 'Starting', maskOutputUrl(outputUrl, key), startedAt, plannedStopTime);
   const streamId = Number(insert.lastInsertRowid);
 
+  const args = ['-hide_banner', ...inputArgs(resolvedInput, livePlaylist?.listPath), ...encoderArgs(encoder), '-f', 'flv', outputUrl];
   const ctx = {
-    label: 'Stream', campaignId, campaignName, args, startedAt, attempt: 1,
+    label: 'Stream', campaignId, campaignName, args, startedAt, attempt: 1, playlist: livePlaylist, playedSeconds: 0,
     secrets: [key, outputUrl],
     onFirstStart: (pid) => {
       const isStreamCopy = !encoder?.mode || encoder.mode === 'Stream Copy (CPU ringan)';
       notifyStreamStarted({
         campaignName, platform, pid, streamId,
-        chosenVideo: path.basename(resolvedInput),
+        chosenVideo: playlist
+          ? `Playlist ${playlist.count} video (${playlist.mode === 'shuffle' ? 'acak' : 'urut'}), mulai dari ${playlist.entries[0].name}`
+          : path.basename(resolvedInput),
         resolution: isStreamCopy ? 'Original (Copy)' : (encoder?.resolution || '1080p Full HD'),
         targetDuration: plannedStopTime ? `${durationMinutes} Menit` : 'Non-stop (Loop)',
         serverMem: `${(os.freemem() / 1024 ** 3).toFixed(2)}GB / ${(os.totalmem() / 1024 ** 3).toFixed(2)}GB`,
@@ -408,15 +430,16 @@ export function startFfmpegStream({ campaignId = null, platform = 'Manual RTMP',
  * Fitur 3: Simulcast — kirim satu input ke banyak RTMP target sekaligus.
  * targets = [{ name, rtmpUrl, streamKey }, ...]
  */
-export function startSimulcastStream({ campaignId = null, platform = 'Simulcast', inputPath, targets, encoder, durationMinutes }) {
+export function startSimulcastStream({ campaignId = null, platform = 'Simulcast', inputPath, playlist = null, targets, encoder, durationMinutes }) {
   if (!Array.isArray(targets) || targets.length < 2) throw Object.assign(new Error('Simulcast membutuhkan minimal 2 target.'), { status: 400 });
   if (targets.length > 5) throw Object.assign(new Error('Simulcast maksimal 5 target.'), { status: 400 });
   const resolvedInput = resolveInputPath(inputPath);
 
   const outputUrls = targets.map((t) => buildOutputUrl({ rtmpUrl: t.rtmpUrl, streamKey: t.streamKey }));
   const teeTargets = outputUrls.map((url) => `[f=flv:onfail=ignore]${url}`).join('|');
-  const args = ['-hide_banner', '-re', '-stream_loop', '-1', '-i', resolvedInput, ...encoderArgs(encoder), '-f', 'tee', teeTargets];
 
+  // Dibuat sebelum baris stream disimpan: bila gagal (disk penuh), tidak ada stream yang tertinggal 'Starting'
+  const livePlaylist = playlist ? openPlaylist(playlist) : null;
   const startedAt = new Date().toISOString();
   const plannedStopTime = plannedStopFrom(durationMinutes);
   const campaignName = campaignNameOf(campaignId);
@@ -434,8 +457,15 @@ export function startSimulcastStream({ campaignId = null, platform = 'Simulcast'
   const streamId = Number(insert.lastInsertRowid);
   const names = targets.map((t) => t.name).join(', ');
 
+  const args = [
+    '-hide_banner', ...inputArgs(resolvedInput, livePlaylist?.listPath),
+    // Muxer tee tidak memilih stream sendiri dan tidak menerjemahkan tag codec MP4 ke FLV
+    '-map', '0:v:0', '-map', '0:a:0?',
+    ...encoderArgs(encoder), '-tag:v', '7', '-tag:a', '10',
+    '-f', 'tee', teeTargets,
+  ];
   const ctx = {
-    label: 'Simulcast', campaignId, campaignName, args, startedAt, attempt: 1,
+    label: 'Simulcast', campaignId, campaignName, args, startedAt, attempt: 1, playlist: livePlaylist, playedSeconds: 0,
     secrets: [...keys, ...outputUrls],
     onFirstStart: () => {
       createNotification('stream_start', 'Simulcast Dimulai', `Campaign "${campaignName}" mulai simulcast ke ${targets.length} platform: ${names}.`, { streamId, campaignName, targets: targets.map((t) => t.name) });

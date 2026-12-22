@@ -472,7 +472,8 @@ export async function startYoutubeLiveCampaign(campaignId, options = {}) {
   const { startFfmpegStream } = await import('./ffmpegRunner.js');
   const { getLiveChatId, startChatbot, normalizeChatbotMode } = await import('./youtubeChatService.js');
   const { startStreamMonitoring } = await import('./youtubeAnalyticsService.js');
-  const { pickCampaignVideo, pickCampaignThumbnail, pickCampaignTitle } = await import('../utils/campaignAssets.js');
+  const { resolveCampaignVideos, playlistSummary } = await import('./videoPlaylist.js');
+  const { pickCampaignThumbnail, pickCampaignTitle } = await import('../utils/campaignAssets.js');
 
   const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(Number(campaignId));
   if (!campaign) throw Object.assign(new Error(`Kampanye #${campaignId} tidak ditemukan.`), { status: 404 });
@@ -484,7 +485,8 @@ export async function startYoutubeLiveCampaign(campaignId, options = {}) {
   if (!youtubeChannelId) throw Object.assign(new Error('YouTube channel belum dipilih. Pilih channel di form kampanye.'), { status: 400 });
 
   // Video & thumbnail hanya dari pilihan user (tanpa fallback acak ke seluruh pustaka)
-  const chosenVideo = pickCampaignVideo(cfg);
+  const videos = await resolveCampaignVideos(cfg, campaign.name);
+  const chosenVideo = videos.video;
   const thumbnailMode = cfg.thumbnailMode || cfg.youtubeThumbnailMode || 'Rotasi otomatis';
   const chosenThumbnail = thumbnailMode === 'Tanpa thumbnail' ? null : pickCampaignThumbnail(cfg);
   if (thumbnailMode === 'Auto Generate via Gemini AI' && !chosenThumbnail) {
@@ -550,6 +552,7 @@ export async function startYoutubeLiveCampaign(campaignId, options = {}) {
       campaignId: campaign.id,
       platform: 'YouTube API',
       inputPath: chosenVideo.path,
+      playlist: videos.playlist,
       rtmpUrl,
       streamKey,
       encoder: cfg.encoder || {},
@@ -604,6 +607,7 @@ export async function startYoutubeLiveCampaign(campaignId, options = {}) {
     liveChatId,
     chosenTitle,
     chosenVideo: { id: chosenVideo.id, name: chosenVideo.name },
+    ...playlistSummary(videos),
     chosenThumbnail: chosenThumbnail ? { id: chosenThumbnail.id, name: chosenThumbnail.name } : null,
   };
 }
