@@ -5,6 +5,19 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Playlist video dalam satu live**: pilih cara putar di form kampanye (satu video acak, playlist urut, atau playlist acak). Berlaku untuk YouTube API, Facebook, RTMP manual, simulcast, dan jadwal otomatis. Setelah koneksi putus, siaran lanjut dari video yang terakhir tayang.
+- **Samakan format**: video dengan resolusi/FPS/audio berbeda bisa dibuatkan salinan seragam di latar belakang agar perpindahan video mulus tanpa re-encode saat live. Video yang belum disamakan dilewati dan dicatat di notifikasi.
+
+### Fixed
+
+- Simulcast gagal dimulai karena FFmpeg tidak menerima stream maupun tag codec untuk muxer `tee`.
+
+---
+
 ## [0.3.1] — 2026-06-07
 
 ### Fixed — Keamanan (Security)

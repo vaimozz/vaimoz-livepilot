@@ -86,6 +86,31 @@ export function formatAssetRotation(label, selectedCount) {
   return `${label}: ${selectedCount} dipilih, server memilih acak saat live`;
 }
 
+export const videoPlayModes = [
+  { value: 'single', label: 'Satu video acak', hint: 'Satu video dipilih acak saat live dimulai, lalu diulang terus.' },
+  { value: 'sequential', label: 'Playlist urut', hint: 'Semua video diputar sesuai nomor urut, lalu diulang dari awal.' },
+  { value: 'shuffle', label: 'Playlist acak', hint: 'Semua video diputar bergantian. Urutannya dikocok ulang di tiap putaran.' },
+];
+
+export function formatVideoPlayMode(mode, selectedCount) {
+  if (mode === 'single' || selectedCount < 2) return formatAssetRotation('Video', selectedCount);
+  return `Video: playlist ${selectedCount} video, ${mode === 'shuffle' ? 'urutan acak' : 'sesuai nomor urut'}`;
+}
+
+/** Aset terpilih sesuai urutan user memilihnya. Pilihan bisa berupa id atau nama (data lama). */
+export function getSelectedAssetsInOrder(assets, selection) {
+  const picked = selection.map((key) => assets.find((a) => String(a.id) === String(key)) || assets.find((a) => a.name === key));
+  return [...new Set(picked.filter(Boolean))];
+}
+
+export function formatPlaylistResult(result) {
+  const parts = [];
+  if (result.playlist) parts.push(`Playlist ${result.playlist.count} video, mulai dari ${result.chosenVideo?.name}`);
+  else parts.push(`Video: ${result.chosenVideo?.name}`);
+  if (result.skippedVideos?.length) parts.push(`${result.skippedVideos.length} video dilewati`);
+  return parts.join(' | ');
+}
+
 export function getYoutubePlaylistsForChannel(playlists, channelId) {
   return playlists.filter((playlist) => String(playlist.channelId) === String(channelId));
 }

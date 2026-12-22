@@ -23,6 +23,7 @@ import { webhooksRouter } from './services/http/webhooks.routes.js';
 import { apikeysRouter } from './services/http/apikeys.routes.js';
 import { facebookRouter } from './services/http/facebook.routes.js';
 import { loadScheduledCampaigns, setupAutoCleanup } from './services/scheduler.js';
+import { resetInterruptedVariants, stopConversions } from './services/videoPlaylist.js';
 import { errorHandler, notFound } from './middleware/errorHandler.js';
 import { spawnSync } from 'node:child_process';
 
@@ -66,6 +67,8 @@ try {
 
   // Job produksi yang terputus karena restart tidak akan pernah selesai
   db.prepare(`UPDATE production_jobs SET status = 'Gagal', error_message = 'Terhenti karena server restart', updated_at = CURRENT_TIMESTAMP WHERE status IN ('Memproses', 'Menunggu')`).run();
+
+  resetInterruptedVariants();
 
   if (result.changes > 0 || campResult.changes > 0 || campDraft.changes > 0) {
     logEvent('INFO', 'Server', `Memperbaiki ${result.changes} stream yatim, merestore ${campResult.changes} kampanye ke Scheduled dan ${campDraft.changes} ke Draft saat startup.`);
@@ -163,6 +166,8 @@ async function gracefulShutdown(signal) {
   } catch (e) {
     console.error('[Shutdown] Gagal menghentikan stream:', e.message);
   }
+
+  stopConversions();
 
   // Tutup HTTP server
   server.close(() => {

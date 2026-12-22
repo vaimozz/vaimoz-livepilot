@@ -9,6 +9,7 @@ import { db, readJson, writeJson, logEvent } from '../../db/database.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { serializeAsset } from '../../utils/serializers.js';
+import { checkPlaylist, preparePlaylist, removeVariants } from '../videoPlaylist.js';
 
 export const assetsRouter = Router();
 
@@ -302,6 +303,16 @@ assetsRouter.post('/upload', upload.array('files', 20), asyncHandler(async (req,
   res.status(201).json({ assets: created });
 }));
 
+// Periksa apakah format video-video ini seragam untuk diputar sebagai playlist
+assetsRouter.post('/playlist/check', asyncHandler(async (req, res) => {
+  res.json(await checkPlaylist(req.body.ids));
+}));
+
+// Buat salinan seragam (di latar belakang) untuk video yang formatnya berbeda
+assetsRouter.post('/playlist/prepare', asyncHandler(async (req, res) => {
+  res.status(202).json(await preparePlaylist(req.body.ids));
+}));
+
 // Mulai download GDrive secara async, kembalikan jobId
 assetsRouter.post('/gdrive', asyncHandler(async (req, res) => {
   const urlOrId = String(req.body.url || '').trim();
@@ -385,6 +396,7 @@ assetsRouter.delete('/:id', asyncHandler(async (req, res) => {
   }
 
   // Delete from DB first, then from disk
+  removeVariants(id);
   db.prepare('DELETE FROM assets WHERE id = ?').run(id);
 
   if (row.path && path.resolve(row.path).startsWith(path.resolve(config.uploadDir) + path.sep) && fs.existsSync(row.path)) {

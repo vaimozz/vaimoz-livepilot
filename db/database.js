@@ -389,6 +389,23 @@ function runMigrations() {
       db.exec('ALTER TABLE streams ADD COLUMN facebook_watch_url TEXT');
     }
 
+    // ── FITUR: Playlist video — salinan video yang formatnya sudah disamakan ──
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS video_variants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        asset_id INTEGER NOT NULL,
+        signature TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'Menunggu',
+        progress INTEGER NOT NULL DEFAULT 0,
+        error_message TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(asset_id, signature),
+        FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE
+      );
+    `);
+
     // ── OPTIMASI: Tambahkan index untuk query yang sering dipakai ─────────────
     db.exec('CREATE INDEX IF NOT EXISTS idx_streams_campaign_id ON streams(campaign_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_streams_status ON streams(status)');
