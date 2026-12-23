@@ -118,8 +118,11 @@ import_archive() { # import_archive FILE|-
   fi
   rm -rf "$tmp"
 
+  # VPS lama mungkin masih live dengan stream key yang sama: jangan lanjutkan live otomatis di sini
+  touch "$APP_DIR/.data-imported"
+
   if id "$APP_USER" >/dev/null 2>&1; then
-    chown -R "$APP_USER:$APP_USER" "$APP_DIR/.env" "$APP_DIR/database.sqlite"* "$APP_DIR/public/uploads" "$APP_DIR/backups"
+    chown -R "$APP_USER:$APP_USER" "$APP_DIR/.env" "$APP_DIR/database.sqlite"* "$APP_DIR/public/uploads" "$APP_DIR/backups" "$APP_DIR/.data-imported"
   fi
   chmod 600 "$APP_DIR/.env"
   say "Data berhasil dipulihkan ke $APP_DIR"

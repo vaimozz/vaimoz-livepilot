@@ -60,7 +60,8 @@ export function StreamHealthCard({ streamId, campaignName, platform }) {
 
   const cfg = statusConfig(health?.status ?? 'critical');
   const StatusIcon = cfg.icon;
-  const fpsPct = Math.min(100, ((health?.fps ?? 0) / TARGET_FPS) * 100);
+  const isCopy = health?.fps === null;
+  const fpsPct = isCopy ? 100 : Math.min(100, ((health?.fps ?? 0) / TARGET_FPS) * 100);
 
   return (
     <Card className="rounded-2xl border bg-slate-900/70 shadow-xl overflow-hidden" style={{ borderColor: 'var(--border-primary)' }}>
@@ -87,14 +88,14 @@ export function StreamHealthCard({ streamId, campaignName, platform }) {
           {/* FPS */}
           <div className="rounded-xl bg-slate-800/60 p-2.5">
             <p className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">FPS</p>
-            <p className="text-lg font-bold text-white tabular-nums">{(health?.fps ?? 0).toFixed(1)}</p>
+            <p className="text-lg font-bold text-white tabular-nums">{isCopy ? 'Asli' : (health?.fps ?? 0).toFixed(1)}</p>
             <div className="mt-1.5 h-1.5 rounded-full bg-slate-700 overflow-hidden">
               <div
                 className="h-full rounded-full transition-all duration-500"
                 style={{ width: `${fpsPct}%`, backgroundColor: fpsPct >= 80 ? '#10b981' : fpsPct >= 40 ? '#f59e0b' : '#ef4444' }}
               />
             </div>
-            <p className="text-[10px] text-slate-600 mt-0.5">target {TARGET_FPS} fps</p>
+            <p className="text-[10px] text-slate-600 mt-0.5">{isCopy ? 'mengikuti video' : `target ${TARGET_FPS} fps`}</p>
           </div>
 
           {/* Bitrate */}

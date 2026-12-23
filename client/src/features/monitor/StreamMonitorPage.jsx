@@ -303,8 +303,8 @@ export function StreamMonitorPage() {
               <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                 {runningStreams.map((s) => (
                   <StreamHealthCard
-                    key={s.streamId}
-                    streamId={s.streamId}
+                    key={s.id}
+                    streamId={s.id}
                     campaignName={s.campaignName}
                     platform={s.platform}
                   />

@@ -8,6 +8,7 @@ import { api } from '@/lib/api.js';
 import { WebhookSettings } from './WebhookSettings.jsx';
 import { ApiKeySettings } from './ApiKeySettings.jsx';
 import { FacebookSettings } from './FacebookSettings.jsx';
+import { OperationsSettings } from './OperationsSettings.jsx';
 import GoogleCloudProjects from './GoogleCloudProjects.jsx';
 
 function channelInitial(ch) {
@@ -487,6 +488,8 @@ export function SettingsPage() {
           </div>
         </CardContent>
       </Card>
+
+      <OperationsSettings telegramSaved={telegramSaved} onMessage={setSettingsMessage} />
 
       {/* System Status */}
       <Card className="rounded-3xl border-slate-800 bg-slate-900/70 shadow-xl">

@@ -141,6 +141,7 @@ export function startStreamMonitoring(streamId, config) {
       db.prepare(`
         UPDATE streams 
         SET youtube_concurrent_viewers = ?,
+            youtube_peak_viewers = MAX(COALESCE(youtube_peak_viewers, 0), ?),
             youtube_total_views = ?,
             youtube_likes = ?,
             youtube_comments = ?,
@@ -148,6 +149,7 @@ export function startStreamMonitoring(streamId, config) {
             updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
       `).run(
+        stats.concurrentViewers,
         stats.concurrentViewers,
         stats.viewCount,
         stats.likeCount,

@@ -389,6 +389,18 @@ function runMigrations() {
       db.exec('ALTER TABLE streams ADD COLUMN facebook_watch_url TEXT');
     }
 
+    // ── FITUR: Lanjut otomatis & penjaga live ─────────────────────────────────
+    // resume_json: cara memulai lagi live ini bila server restart (NULL = tidak perlu dilanjutkan)
+    if (!streamCols.includes('resume_json')) {
+      db.exec('ALTER TABLE streams ADD COLUMN resume_json TEXT');
+    }
+    if (!streamCols.includes('last_alive_at')) {
+      db.exec('ALTER TABLE streams ADD COLUMN last_alive_at TEXT');
+    }
+    if (!streamCols.includes('youtube_peak_viewers')) {
+      db.exec('ALTER TABLE streams ADD COLUMN youtube_peak_viewers INTEGER DEFAULT 0');
+    }
+
     // ── FITUR: Playlist video — salinan video yang formatnya sudah disamakan ──
     db.exec(`
       CREATE TABLE IF NOT EXISTS video_variants (

@@ -3,11 +3,9 @@ import { db, writeJson, logEvent } from '../../db/database.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { serializeCampaign, serializeStream } from '../../utils/serializers.js';
-import { startFfmpegStream, startSimulcastStream, ACTIVE_STATUS_SQL } from '../ffmpegRunner.js';
-import { startYoutubeLiveCampaign } from '../youtubeLiveService.js';
+import { ACTIVE_STATUS_SQL } from '../ffmpegRunner.js';
+import { startRtmpCampaign, startSimulcastCampaign, startYoutubeCampaign } from '../campaignLauncher.js';
 import { stopScheduledCampaign } from '../scheduler.js';
-import { pickCampaignThumbnail, pickCampaignTitle, hasActiveStream } from '../../utils/campaignAssets.js';
-import { resolveCampaignVideos, playlistSummary } from '../videoPlaylist.js';
 import {
   startChatbot,
   stopChatbot,
@@ -94,78 +92,12 @@ campaignsRouter.delete('/:id', asyncHandler(async (req, res) => {
 // Baca config campaign → pilih video+thumbnail acak → jalankan FFmpeg
 // ═══════════════════════════════════════════════════════════════════════════════
 campaignsRouter.post('/:id/start', asyncHandler(async (req, res) => {
-  const id = Number(req.params.id);
-  const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(id);
-  if (!campaign) return res.status(404).json({ error: 'Kampanye tidak ditemukan.' });
-
-  let cfg = {};
-  try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
-
-  let rtmpUrl   = String(req.body.rtmpUrl   || cfg.rtmpUrl   || '').trim();
-  let streamKey = String(req.body.streamKey || cfg.streamKey || '').trim();
-
-  // Ditentukan lebih dulu supaya video yang bermasalah tidak meninggalkan live kosong di Facebook
-  const videos = await resolveCampaignVideos(cfg, campaign.name);
-  const chosenVideo = videos.video;
-  // Dicek setelah membaca format video (async) agar klik ganda tidak memulai dua live
-  if (hasActiveStream(id)) return res.status(409).json({ error: 'Kampanye ini sudah live. Hentikan dulu sebelum memulai lagi.' });
-
-  // Facebook Live via Graph API: buat live video dan pakai RTMPS dinamis dari Facebook
-  let facebookLive = null;
-  if (cfg.facebookPageId) {
-    const pageRow = db.prepare('SELECT access_token FROM facebook_pages WHERE page_id = ?').get(String(cfg.facebookPageId));
-    if (!pageRow) return res.status(400).json({ error: 'Halaman Facebook pada kampanye ini belum tersambung di Pengaturan.' });
-    const { createFacebookLiveVideo } = await import('../facebookLiveService.js');
-    facebookLive = await createFacebookLiveVideo({
-      pageId: String(cfg.facebookPageId),
-      pageAccessToken: pageRow.access_token,
-      title: pickCampaignTitle(cfg.liveTitles, campaign.name),
-      description: cfg.description || '',
-    });
-    rtmpUrl = facebookLive.secureStreamUrl || facebookLive.streamUrl;
-    streamKey = '';
-  }
-
-  if (!rtmpUrl) {
-    return res.status(400).json({ error: 'RTMP URL tidak ditemukan. Isi RTMP URL di form kampanye dan simpan draft dulu.' });
-  }
-
-  const chosenThumbnail = cfg.thumbnailMode === 'Tanpa thumbnail' ? null : pickCampaignThumbnail(cfg);
-  const chosenTitle = pickCampaignTitle(cfg.liveTitles, campaign.name);
-
-  const encoder  = cfg.encoder  || {};
-  const platform = facebookLive ? 'Facebook Live' : (cfg.platform || 'Manual RTMP');
-  const durationMinutes = Number(req.body.durationMinutes) > 0 ? Number(req.body.durationMinutes) : undefined;
-
-  let started;
-  try {
-    started = startFfmpegStream({ campaignId: id, platform, inputPath: chosenVideo.path, playlist: videos.playlist, rtmpUrl, streamKey, encoder, durationMinutes });
-  } catch (err) {
-    if (facebookLive) {
-      const pageRow = db.prepare('SELECT access_token FROM facebook_pages WHERE page_id = ?').get(String(cfg.facebookPageId));
-      const { endFacebookLiveVideo } = await import('../facebookLiveService.js');
-      await endFacebookLiveVideo(facebookLive.liveVideoId, pageRow?.access_token).catch(() => {});
-    }
-    throw err;
-  }
-
-  // Status 'Aktif' baru diset setelah FFmpeg benar-benar berhasil dijalankan
-  db.prepare('UPDATE campaigns SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Aktif', id);
-  db.prepare('UPDATE streams SET chosen_video_id = ?, chosen_thumbnail_id = ?, chosen_title = ?, facebook_live_video_id = ?, facebook_watch_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-    .run(chosenVideo.id ?? null, chosenThumbnail?.id ?? null, chosenTitle, facebookLive?.liveVideoId ?? null, facebookLive?.permalinkUrl ?? null, started.streamId);
-
-  logEvent('INFO', 'Kampanye', `Campaign #${id} "${campaign.name}" dimulai. Video: ${chosenVideo.name}, Thumbnail: ${chosenThumbnail?.name || 'none'}, Judul: ${chosenTitle}`);
-
-  res.status(201).json({
-    ok: true,
-    streamId: started.streamId,
-    pid: started.pid,
-    chosenVideo:     { id: chosenVideo.id, name: chosenVideo.name },
-    ...playlistSummary(videos),
-    chosenThumbnail: chosenThumbnail ? { id: chosenThumbnail.id, name: chosenThumbnail.name } : null,
-    chosenTitle,
-    facebookWatchUrl: facebookLive?.permalinkUrl ?? null,
+  const result = await startRtmpCampaign(req.params.id, {
+    rtmpUrl: req.body.rtmpUrl,
+    streamKey: req.body.streamKey,
+    durationMinutes: Number(req.body.durationMinutes) > 0 ? Number(req.body.durationMinutes) : undefined,
   });
+  res.status(201).json({ ok: true, ...result });
 }));
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -173,36 +105,9 @@ campaignsRouter.post('/:id/start', asyncHandler(async (req, res) => {
 // Start campaign dengan YouTube API - create broadcast, bind stream, start FFmpeg
 // ═══════════════════════════════════════════════════════════════════════════════
 campaignsRouter.post('/:id/start-youtube-live', asyncHandler(async (req, res) => {
-  const id = Number(req.params.id);
-  const campaign = db.prepare('SELECT * FROM campaigns WHERE id = ?').get(id);
-  if (!campaign) return res.status(404).json({ error: 'Kampanye tidak ditemukan.' });
-  if (hasActiveStream(id)) return res.status(409).json({ error: 'Kampanye ini sudah live. Hentikan dulu sebelum memulai lagi.' });
-
-  let cfg = {};
-  try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
-
-  // Durasi auto-stop dari form kampanye (0 = non-stop)
-  const autoStop = cfg.youtubeAutoStopEnabled ?? cfg.autoStopEnabled ?? true;
-  let durationMinutes = 0;
-  if (autoStop) {
-    const dmode = cfg.durationMode || cfg.youtubeDurationMode || 'Tetap (Pilih Durasi Jam)';
-    if (dmode === 'Tetap (Pilih Durasi Jam)') {
-      durationMinutes = Math.round((parseFloat(cfg.stopTime || cfg.youtubeStopTime || '0') || 0) * 60);
-    } else if (dmode === 'Acak (Random Range)') {
-      let minH = parseFloat(cfg.randomStopMin || '1') || 1;
-      let maxH = parseFloat(cfg.randomStopMax || '3') || 3;
-      if (maxH < minH) [minH, maxH] = [maxH, minH];
-      durationMinutes = Math.round((minH + Math.random() * (maxH - minH)) * 60);
-    } else {
-      durationMinutes = parseInt(cfg.repeatLiveDuration || '60', 10) || 60;
-    }
-  }
-
-  // Logika yang sama dengan scheduler (satu sumber kebenaran)
-  const result = await startYoutubeLiveCampaign(id, {
-    durationMinutes: durationMinutes > 0 ? durationMinutes : undefined,
-    channelIdOverride: req.body.youtubeChannelId,
-    scheduledStartTime: req.body.scheduledStartTime || null,
+  const result = await startYoutubeCampaign(req.params.id, {
+    channelId: req.body.youtubeChannelId,
+    scheduledStartTime: req.body.scheduledStartTime,
   });
 
   res.status(201).json({
@@ -245,37 +150,11 @@ campaignsRouter.post('/:id/start-simulcast', asyncHandler(async (req, res) => {
     if (!t || !t.rtmpUrl) return res.status(400).json({ error: `Target "${t?.name || '?'}" tidak memiliki RTMP URL.` });
   }
 
-  let cfg = {};
-  try { cfg = JSON.parse(campaign.config_json || '{}'); } catch { cfg = {}; }
-
-  const videos = await resolveCampaignVideos(cfg, campaign.name);
-  const chosenVideo = videos.video;
-  // Dicek setelah membaca format video (async) agar klik ganda tidak memulai dua live
-  if (hasActiveStream(id)) return res.status(409).json({ error: 'Kampanye ini sudah live. Hentikan dulu sebelum memulai lagi.' });
-  const encoder = cfg.encoder || {};
-  const durationMinutes = Number(req.body.durationMinutes) > 0 ? Number(req.body.durationMinutes) : undefined;
-
-  const started = startSimulcastStream({
-    campaignId: id,
-    platform: `Simulcast (${targets.map((t) => t.name).join(', ')})`,
-    inputPath: chosenVideo.path,
-    playlist: videos.playlist,
+  const result = await startSimulcastCampaign(id, {
     targets,
-    encoder,
-    durationMinutes,
+    durationMinutes: Number(req.body.durationMinutes) > 0 ? Number(req.body.durationMinutes) : undefined,
   });
-  db.prepare('UPDATE campaigns SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('Aktif', id);
-
-  logEvent('INFO', 'Kampanye', `Campaign #${id} simulcast dimulai ke ${targets.length} platform. Stream #${started.streamId}`);
-
-  res.status(201).json({
-    ok: true,
-    streamId: started.streamId,
-    pid: started.pid,
-    chosenVideo: { id: chosenVideo.id, name: chosenVideo.name },
-    ...playlistSummary(videos),
-    targets: targets.map((t) => ({ name: t.name })),
-  });
+  res.status(201).json({ ok: true, ...result });
 }));
 
 // ── POST /campaigns/:id/save-as-template ──────────────────────────────────────

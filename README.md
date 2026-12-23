@@ -16,13 +16,14 @@ Platform live streaming automation berbasis web untuk konten creator. Streaming 
 
 | Kategori | Fitur |
 |---|---|
-| **Streaming** | FFmpeg streaming, YouTube Live API, Manual RTMP, auto-reconnect (3x retry) |
+| **Streaming** | FFmpeg streaming, YouTube Live API, Manual RTMP, auto-reconnect sampai sekitar 50 menit, lanjut otomatis setelah server restart |
 | **Aset** | Upload lokal, import Google Drive, library management, metadata otomatis |
 | **Campaign** | YouTube API mode, Manual RTMP mode, rotasi video/thumbnail acak, playlist video (urut/acak) dalam satu live |
 | **Otomasi** | Scheduler recurring (harian/mingguan/bulanan), Smart Stop, Smart Humanizer |
 | **Chatbot** | Kirim pesan ke live chat otomatis, interval custom, mode sequential/random |
 | **Analytics** | Concurrent viewers, total views, likes, comments, grafik harian |
 | **Notifikasi** | Telegram: stream start/stop/error, broadcast live, viewer milestone |
+| **Operasional 24/7** | Kontrol live dari Telegram, penjaga live (stream macet, tersendat, disk/memori/CPU), laporan harian |
 | **Produksi** | Gabung video + audio jadi satu file MP4 dengan FFmpeg |
 | **Monitoring** | Server metrics (CPU, RAM, disk, network), activity logs real-time |
 
@@ -83,6 +84,14 @@ sudo livepilot import FILE.tar   # pulihkan arsip
 sudo livepilot pull IP_VPS_LAMA  # tarik data langsung dari VPS lain lewat SSH
 ```
 
+### Kontrol dari Telegram
+
+1. Buat bot di @BotFather, lalu isi Bot Token dan Chat ID di **Pengaturan → Notifikasi Telegram**.
+2. Nyalakan **Kontrol lewat Telegram** di kartu **Operasional 24/7**.
+3. Kirim `/bantuan` ke bot. Tersedia `/status`, `/kampanye` (mulai/hentikan), `/jadwal`, `/server`, dan `/laporan`.
+
+Hanya Chat ID yang tersimpan yang dilayani. Jika berupa grup, semua anggota grup bisa mengontrol live. Satu bot hanya bisa dipakai satu server, jadi matikan fitur ini di VPS lama setelah pindah.
+
 ### Pindah ke VPS Baru
 
 Database, video/thumbnail/audio, `.env`, akun YouTube yang sudah terhubung, campaign, dan jadwal semuanya ikut pindah.
@@ -108,6 +117,8 @@ Simpan file `.tar` itu (mis. `scp root@IP_VPS_LAMA:/root/livepilot-data-*.tar .`
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vaimozz/vaimoz-livepilot/main/install.sh | sudo RESTORE_FILE=/root/livepilot-data-TANGGAL.tar bash
 ```
+
+> Live yang sedang berjalan di VPS lama tidak otomatis dimulai di VPS baru, supaya tidak tayang ganda dengan stream key yang sama. Hentikan di VPS lama, lalu mulai dari dashboard VPS baru.
 
 > Setelah pindah, alamat (IP/domain) di `.env` otomatis disesuaikan dengan VPS baru. Jika memakai domain, arahkan A record domain ke IP VPS baru **sebelum** menjalankan installer agar SSL bisa dipasang. Jika alamat berubah dan memakai mode YouTube API, daftarkan redirect URI baru yang ditampilkan installer di Google Cloud Console. Data di VPS yang sudah mati tidak bisa diambil lagi, jadi lakukan export sebelum masa trial habis.
 
