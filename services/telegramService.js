@@ -9,15 +9,16 @@
 
 import { db, logEvent } from '../db/database.js';
 
-const TELEGRAM_API = 'https://api.telegram.org/bot';
+// Bisa diarahkan ke server Bot API sendiri lewat TELEGRAM_API_URL
+const TELEGRAM_API = `${(process.env.TELEGRAM_API_URL || 'https://api.telegram.org').replace(/\/+$/, '')}/bot`;
 
 // parse_mode HTML: teks dinamis (nama kampanye, judul, nama file) wajib di-escape,
 // jika tidak Telegram menolak pesan yang mengandung <, > atau &.
-function esc(value) {
+export function esc(value) {
   return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function getTelegramConfig() {
+export function getTelegramConfig() {
   const tokenRow = db.prepare("SELECT value FROM settings WHERE key = 'telegram_bot_token'").get();
   const chatRow  = db.prepare("SELECT value FROM settings WHERE key = 'telegram_chat_id'").get();
   return {
@@ -29,6 +30,21 @@ function getTelegramConfig() {
 function isPrefEnabled(key) {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
   return row ? row.value === 'true' : true; // default enabled
+}
+
+/** Panggil method Bot API. Melempar error berisi keterangan dari Telegram (tanpa token). */
+export async function callTelegram(botToken, method, body = {}, signal = AbortSignal.timeout(15_000)) {
+  const res = await fetch(`${TELEGRAM_API}${botToken}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    throw Object.assign(new Error(data.description || `HTTP ${res.status}`), { code: data.error_code, retryAfter: data.parameters?.retry_after });
+  }
+  return data.result;
 }
 
 export async function sendTelegram(text, options = {}) {
@@ -118,6 +134,16 @@ export async function notifyStreamReconnecting({ campaignName, attempt, maxRetri
     `⏳ <b>Jeda:</b> ${esc(delaySeconds)} detik`,
     ``,
     `🕐 ${new Date().toLocaleString('id-ID')}`,
+  ].join('\n'));
+}
+
+export async function notifyStreamRecovered({ campaignName, seconds }) {
+  if (!isPrefEnabled('notify_stream_error')) return;
+  return sendTelegram([
+    `✅ <b>LIVE TERSAMBUNG LAGI</b>`,
+    ``,
+    `📌 <b>Kampanye:</b> ${esc(campaignName)}`,
+    `⏱ <b>Terputus selama:</b> ${esc(seconds < 120 ? `${seconds} detik` : `${Math.round(seconds / 60)} menit`)}`,
   ].join('\n'));
 }
 

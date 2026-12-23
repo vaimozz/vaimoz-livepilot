@@ -19,6 +19,9 @@ export async function stopActiveCampaignStream(campaignId, options = {}) {
     return { ok: false, stopped: false, message: 'Kampanye tidak ditemukan.' };
   }
 
+  // Live yang sedang menunggu dilanjutkan otomatis ikut dibatalkan
+  if (!options.streamId) db.prepare('UPDATE streams SET resume_json = NULL WHERE campaign_id = ?').run(id);
+
   // Termasuk stream yang sedang 'Reconnecting' agar tidak hidup lagi setelah user menekan Stop.
   let activeStreams = db.prepare(
     `SELECT * FROM streams WHERE campaign_id = ? AND status IN (${ACTIVE_STATUS_SQL})`

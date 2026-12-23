@@ -24,6 +24,12 @@ import { apikeysRouter } from './services/http/apikeys.routes.js';
 import { facebookRouter } from './services/http/facebook.routes.js';
 import { loadScheduledCampaigns, setupAutoCleanup } from './services/scheduler.js';
 import { resetInterruptedVariants, stopConversions } from './services/videoPlaylist.js';
+import { suspendAllStreams } from './services/ffmpegRunner.js';
+import { resumeInterruptedStreams, takeInterruptedStreams } from './services/streamRecovery.js';
+import { getOperations } from './services/operationsConfig.js';
+import { startStreamGuard } from './services/streamGuard.js';
+import { applyReportSchedule } from './services/dailyReport.js';
+import { applyTelegramControl, stopTelegramControl } from './services/telegramControl.js';
 import { errorHandler, notFound } from './middleware/errorHandler.js';
 import { spawnSync } from 'node:child_process';
 
@@ -47,7 +53,9 @@ function isFfmpegProcess(pid) {
   }
 }
 
+let interruptedStreams = [];
 try {
+  interruptedStreams = takeInterruptedStreams();
   const activeStreams = db.prepare(`SELECT id, pid FROM streams WHERE status IN ('Online', 'Starting', 'Reconnecting', 'Stopping')`).all();
   for (const stream of activeStreams) {
     if (stream.pid && isFfmpegProcess(stream.pid)) {
@@ -145,6 +153,13 @@ const server = app.listen(config.port, () => {
   verifyFfmpegBinary();
   const scheduled = loadScheduledCampaigns();
   setupAutoCleanup();
+  startStreamGuard();
+  applyReportSchedule();
+  applyTelegramControl();
+  // Jeda singkat memberi waktu server tujuan melepas koneksi lama dengan stream key yang sama
+  setTimeout(() => {
+    resumeInterruptedStreams(interruptedStreams).catch((e) => logEvent('ERROR', 'Lanjut Otomatis', e.message));
+  }, 5_000);
   logEvent('SERVER', 'Server', `Vaimoz LivePilot backend online pada port ${config.port}`);
   console.log(`Vaimoz LivePilot backend: http://localhost:${config.port}`);
   if (scheduled.length) console.log(`Loaded ${scheduled.length} scheduled campaign(s).`);
@@ -155,10 +170,14 @@ async function gracefulShutdown(signal) {
   logEvent('INFO', 'Server', `Menerima signal ${signal}. Memulai graceful shutdown...`);
   console.log(`[Shutdown] Menerima ${signal}, menutup server...`);
 
+  stopTelegramControl();
+
   // Stop semua stream aktif
   try {
+    // Dengan lanjut otomatis, live hanya dijeda dan dihidupkan lagi saat server menyala
+    if (getOperations().autoResume) suspendAllStreams();
     const { listRunningStreams, stopFfmpegStream } = await import('./services/ffmpegRunner.js');
-    const running = listRunningStreams();
+    const running = getOperations().autoResume ? [] : listRunningStreams();
     for (const s of running) {
       stopFfmpegStream(s.streamId);
       logEvent('INFO', 'Server', `Menghentikan stream #${s.streamId} (PID ${s.pid}) saat shutdown.`);
@@ -175,6 +194,9 @@ async function gracefulShutdown(signal) {
     console.log('[Shutdown] HTTP server ditutup. Selesai.');
     process.exit(0);
   });
+
+  // Koneksi yang menganggur (dashboard, monitor realtime) tidak boleh menahan restart 10 detik
+  setTimeout(() => server.closeAllConnections(), 2_000);
 
   // Force exit setelah 10 detik jika server tidak mau tutup
   setTimeout(() => {

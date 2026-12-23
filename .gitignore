@@ -10,3 +10,4 @@ public/uploads/*
 *.sqlite-*
 .env
 .DS_Store
+.data-imported

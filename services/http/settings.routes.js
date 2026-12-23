@@ -10,6 +10,9 @@ import { db, logEvent } from '../../db/database.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { testTelegramConnection } from '../telegramService.js';
+import { getOperations, saveOperations } from '../operationsConfig.js';
+import { applyTelegramControl, getControlStatus } from '../telegramControl.js';
+import { applyReportSchedule, sendDailyReport } from '../dailyReport.js';
 
 export const settingsRouter = Router();
 settingsRouter.use(requireAuth);
@@ -173,6 +176,7 @@ settingsRouter.post('/telegram/save', asyncHandler(async (req, res) => {
 
   if (botToken) setSetting('telegram_bot_token', botToken);
   setSetting('telegram_chat_id', chatId);
+  applyTelegramControl();
   logEvent('INFO', 'Settings', 'Telegram credentials disimpan ke database.');
   res.json({ ok: true, message: 'Telegram credentials berhasil disimpan.' });
 }));
@@ -180,6 +184,7 @@ settingsRouter.post('/telegram/save', asyncHandler(async (req, res) => {
 // ── DELETE /api/settings/telegram ────────────────────────────────────────────
 settingsRouter.delete('/telegram', asyncHandler(async (req, res) => {
   db.prepare("DELETE FROM settings WHERE key IN ('telegram_bot_token', 'telegram_chat_id')").run();
+  applyTelegramControl();
   logEvent('INFO', 'Settings', 'Telegram credentials dihapus.');
   res.json({ ok: true });
 }));
@@ -211,6 +216,29 @@ settingsRouter.post('/notifications', asyncHandler(async (req, res) => {
   for (const [key, value] of Object.entries(prefs)) setSetting(key, value);
   logEvent('INFO', 'Settings', 'Notification preferences saved.');
   res.json({ ok: true, saved: prefs });
+}));
+
+// ── Operasional 24/7: lanjut otomatis, penjaga live, kontrol Telegram, laporan ─
+settingsRouter.get('/operations', asyncHandler(async (req, res) => {
+  res.json({ operations: getOperations(), telegram: getControlStatus() });
+}));
+
+settingsRouter.post('/operations', asyncHandler(async (req, res) => {
+  const before = getOperations();
+  const operations = saveOperations(req.body || {});
+  // Kontrol Telegram hanya dimuat ulang bila berubah, supaya sesi yang sehat tidak terputus
+  if (before.telegramControl !== operations.telegramControl) applyTelegramControl();
+  applyReportSchedule();
+  logEvent('INFO', 'Settings', 'Pengaturan operasional 24/7 disimpan.');
+  res.json({ ok: true, operations, telegram: getControlStatus() });
+}));
+
+settingsRouter.post('/operations/report', asyncHandler(async (req, res) => {
+  const result = await sendDailyReport();
+  if (!result.ok) {
+    return res.status(400).json({ error: result.reason === 'not_configured' ? 'Isi Bot Token dan Chat ID Telegram dulu.' : `Telegram menolak: ${result.reason}` });
+  }
+  res.json({ ok: true });
 }));
 
 // ── POST /api/settings/gemini/generate-metadata ──────────────────────────────

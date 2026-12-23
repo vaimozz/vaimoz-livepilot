@@ -10,6 +10,7 @@
     "server": "node app.js",
     "build": "vite build --config client/vite.config.js",
     "preview": "vite preview --config client/vite.config.js --host 0.0.0.0",
+    "test": "node --test tests/*.test.js",
     "smoke:server": "node --check app.js && node scripts/smoke-server.js",
     "start": "node app.js",
     "migrate": "node scripts/migrate.js",

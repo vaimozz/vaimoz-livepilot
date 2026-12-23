@@ -21,13 +21,16 @@ healthRouter.use(requireAuth);
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function computeHealthStatus(metrics) {
   if (!metrics) return 'critical';
-  const { fps, bitrate, updatedAt } = metrics;
+  const { fps, bitrate, speed, updatedAt } = metrics;
 
   // Periksa staleness — tidak ada update > 10 detik = critical
   if (updatedAt) {
     const secondsAgo = (Date.now() - new Date(updatedAt).getTime()) / 1000;
     if (secondsAgo > 10) return 'critical';
   }
+
+  // Mode stream copy: video diteruskan apa adanya, jadi yang dinilai adalah kecepatan kirim
+  if (fps === null) return parseFloat(speed) >= 0.9 ? 'healthy' : 'degraded';
 
   if (fps >= 20 && bitrate >= 1000) return 'healthy';
   if (fps >= 10 || bitrate >= 500) return 'degraded';
@@ -58,7 +61,7 @@ healthRouter.get('/stream/:streamId', (req, res) => {
 
     const payload = {
       streamId,
-      fps: metrics?.fps ?? 0,
+      fps: metrics ? metrics.fps : 0,
       bitrate: metrics?.bitrate ?? 0,
       frame: metrics?.frame ?? 0,
       speed: metrics?.speed ?? '',

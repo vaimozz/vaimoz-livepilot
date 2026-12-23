@@ -493,7 +493,7 @@ export async function startYoutubeLiveCampaign(campaignId, options = {}) {
     logEvent('WARN', 'YouTube Live', 'Mode thumbnail "Auto Generate via Gemini AI" belum tersedia; broadcast dibuat tanpa thumbnail kustom.');
   }
 
-  let chosenTitle = parseSpintax(pickCampaignTitle(cfg.youtubeLiveTitles || cfg.liveTitles, campaign.name));
+  let chosenTitle = options.reuse?.title || parseSpintax(pickCampaignTitle(cfg.youtubeLiveTitles || cfg.liveTitles, campaign.name));
   if (chosenTitle.length > 100) chosenTitle = chosenTitle.substring(0, 97) + '...';
   let chosenDescription = parseSpintax(cfg.youtubeDescription || cfg.description || '');
   if (chosenDescription.length > 5000) chosenDescription = chosenDescription.substring(0, 4997) + '...';
@@ -501,7 +501,8 @@ export async function startYoutubeLiveCampaign(campaignId, options = {}) {
   logEvent('INFO', 'YouTube Live', `Memulai YouTube Live untuk kampanye #${campaignId}: ${chosenTitle}`);
 
   const privacySetting = String(cfg.youtubePrivacy || cfg.privacy || 'Publik').toLowerCase();
-  const broadcastData = await createYoutubeLiveBroadcast({
+  // options.reuse: broadcast yang masih terbuka saat live dilanjutkan setelah server restart
+  const broadcastData = options.reuse || await createYoutubeLiveBroadcast({
     channelId: youtubeChannelId,
     title: chosenTitle,
     description: chosenDescription,
@@ -535,13 +536,13 @@ export async function startYoutubeLiveCampaign(campaignId, options = {}) {
 
   const { rtmpUrl, streamKey, broadcastId, streamId, watchUrl } = broadcastData;
 
-  if (chosenThumbnail?.path) {
+  if (!options.reuse && chosenThumbnail?.path) {
     try { await uploadBroadcastThumbnail(youtubeChannelId, broadcastId, chosenThumbnail.path); }
     catch (e) { logEvent('WARN', 'YouTube Live', `Thumbnail upload gagal: ${e.message}`); }
   }
 
   const playlistId = cfg.youtubePlaylistId || cfg.playlist?.id;
-  if (playlistId) {
+  if (playlistId && !options.reuse) {
     try { await addBroadcastToPlaylist(youtubeChannelId, broadcastId, playlistId); }
     catch (e) { logEvent('WARN', 'YouTube Live', `Add to playlist gagal: ${e.message}`); }
   }
@@ -557,6 +558,7 @@ export async function startYoutubeLiveCampaign(campaignId, options = {}) {
       streamKey,
       encoder: cfg.encoder || {},
       durationMinutes: options.durationMinutes,
+      resume: { kind: 'youtube', rtmpUrl, streamKey, broadcastId, streamId, watchUrl, title: chosenTitle },
     });
   } catch (err) {
     // FFmpeg gagal dijalankan → jangan tinggalkan broadcast yatim di channel

@@ -256,6 +256,9 @@ export const api = {
     deleteTelegram: () => apiRequest('/settings/telegram', { method: 'DELETE' }),
     getNotifPrefs: () => apiRequest('/settings/notifications/prefs'),
     saveNotifPrefs: (prefs) => apiRequest('/settings/notifications', { method: 'POST', body: JSON.stringify(prefs) }),
+    getOperations: () => apiRequest('/settings/operations'),
+    saveOperations: (payload) => apiRequest('/settings/operations', { method: 'POST', body: JSON.stringify(payload) }),
+    sendReport: () => apiRequest('/settings/operations/report', { method: 'POST' }),
     // Google OAuth credentials
     saveGoogle: (clientId, clientSecret, redirectUri) => apiRequest('/settings/google/save', { method: 'POST', body: JSON.stringify({ clientId, clientSecret, redirectUri }) }),
     deleteGoogle: () => apiRequest('/settings/google', { method: 'DELETE' }),

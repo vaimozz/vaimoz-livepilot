@@ -11,10 +11,19 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **Playlist video dalam satu live**: pilih cara putar di form kampanye (satu video acak, playlist urut, atau playlist acak). Berlaku untuk YouTube API, Facebook, RTMP manual, simulcast, dan jadwal otomatis. Setelah koneksi putus, siaran lanjut dari video yang terakhir tayang.
 - **Samakan format**: video dengan resolusi/FPS/audio berbeda bisa dibuatkan salinan seragam di latar belakang agar perpindahan video mulus tanpa re-encode saat live. Video yang belum disamakan dilewati dan dicatat di notifikasi.
+- **Lanjut otomatis**: live yang terputus karena server restart atau update dimulai lagi dengan sisa durasinya. Broadcast YouTube yang sama dipakai lagi selama belum ditutup YouTube.
+- **Penjaga live**: live yang macet lebih dari 60 detik disambungkan ulang, dan ada peringatan bila live tersendat atau disk, memori, atau CPU hampir penuh.
+- **Kontrol lewat Telegram**: mulai, hentikan, dan cek live, jadwal, serta server dari bot. Mati secara default.
+- **Laporan harian** ke Telegram. Mati secara default.
+
+### Changed
+
+- Live yang sudah stabil terus mencoba menyambung sekitar 50 menit (sebelumnya menyerah setelah 3 kali). Live yang belum pernah stabil tetap menyerah setelah 3 kali.
 
 ### Fixed
 
 - Simulcast gagal dimulai karena FFmpeg tidak menerima stream maupun tag codec untuk muxer `tee`.
+- Stream Health Monitor selalu menampilkan CRITICAL, terutama pada mode Stream Copy.
 
 ---
 
